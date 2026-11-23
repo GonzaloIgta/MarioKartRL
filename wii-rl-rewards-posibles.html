@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rewards posibles en Wii-RL</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: catálogo de fichas técnicas, una por reward, agrupadas por familia; índice lateral en escritorio. */
+:root {
+  --bg: #f3f4f6; --surface: #ffffff; --fg: #16191f; --muted: #5b6270; --line: #d9dce3;
+  --accent: #2346d4; --accent-soft: #e4e9fd;
+  --risk: #a35a00; --risk-soft: #fbeedb;
+  --code-bg: #1b1f2a; --code-fg: #e6e8ef; --code-com: #8a93a8; --code-num: #ffc66d;
+  --display: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12151b; --surface: #1a1e27; --fg: #e8eaf0; --muted: #9aa2b3; --line: #2c3240;
+    --accent: #7f9bff; --accent-soft: #232c4d; --risk: #f0b15a; --risk-soft: #33270f;
+    --code-bg: #0c0e13; color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--body); font-size: 16px; line-height: 1.6;
+  padding: 0 max(16px, env(safe-area-inset-right, 0px)) 4rem max(16px, env(safe-area-inset-left, 0px)); }
+.wrap { max-width: 1120px; margin: 0 auto; }
+header { padding-block: 3rem 1.5rem; border-bottom: 1px solid var(--line); margin-bottom: 2rem; }
+.eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+h1, h2, h3 { font-family: var(--display); line-height: 1.1; margin: 0; text-wrap: balance; }
+h1 { font-size: clamp(2.4rem, 6vw, 3.6rem); font-weight: 800; margin-block: .4rem .8rem; }
+h2 { font-size: 1.9rem; font-weight: 700; margin-block: 3rem .4rem; scroll-margin-top: 1rem; }
+h3 { font-size: 1.45rem; font-weight: 700; }
+p { margin: 0 0 .9rem; }
+.lede { font-size: 1.1rem; color: var(--muted); max-width: 70ch; }
+.fam-intro { color: var(--muted); max-width: 70ch; margin-bottom: 1.2rem; }
+code { font-family: var(--mono); font-size: .86em; background: var(--accent-soft); padding: .06em .35em; border-radius: 4px; }
+a { color: var(--accent); }
+
+.layout { display: grid; grid-template-columns: 220px 1fr; gap: 40px; }
+nav.toc { position: sticky; top: 1rem; align-self: start; font-size: .9rem; }
+nav.toc b { font-family: var(--mono); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); display: block; margin: 1rem 0 .3rem; }
+nav.toc a { display: block; color: var(--fg); text-decoration: none; padding: 2px 0; }
+nav.toc a:hover, nav.toc a:focus-visible { color: var(--accent); }
+main { min-width: 0; }
+@media (max-width: 860px) { .layout { grid-template-columns: 1fr; } nav.toc { position: static; columns: 2; } }
+
+.concepts { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; }
+.concept { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; min-width: 0; }
+.concept b { display: block; font-family: var(--display); font-size: 1.15rem; margin-bottom: 4px; }
+.concept p { font-size: .93rem; color: var(--muted); margin: 0; }
+
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 20px 22px; margin-bottom: 16px; scroll-margin-top: 1rem; min-width: 0; }
+.card-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 12px; margin-bottom: .6rem; }
+.tag { font-family: var(--mono); font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); }
+.vars { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 24px; margin-top: .4rem; }
+@media (max-width: 640px) { .grid2 { grid-template-columns: 1fr; } }
+.grid2 > div { min-width: 0; }
+.k { font-family: var(--mono); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); display: block; margin-bottom: 2px; }
+.grid2 p { font-size: .95rem; }
+.trap { background: var(--risk-soft); border-radius: 6px; padding: 8px 12px; }
+.trap .k { color: var(--risk); }
+pre { background: var(--code-bg); color: var(--code-fg); font-family: var(--mono); font-size: 13px; line-height: 1.55; padding: 12px 16px; border-radius: 6px; overflow-x: auto; margin: .3rem 0 .9rem; }
+pre .c { color: var(--code-com); } pre .n { color: var(--code-num); }
+pre .k { display: inline; margin: 0; font-size: inherit; letter-spacing: 0; text-transform: none; color: #8fb0ff; }
+footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line); font-size: .85rem; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div class="eyebrow">VIPTankz/Wii-RL · Mario Kart Wii · Luigi Circuit · 150cc · agente BTR</div>
+  <h1>Rewards posibles en Wii-RL</h1>
+  <p class="lede">Cada recompensa que se puede construir con las variables que el entorno ya lee de la memoria del juego: qué es, cómo se calcula, qué aprende el agente con ella y cómo puede hacer trampa. Las fichas marcadas «En el repo» son las que ya usa <code>DolphinScript.py</code>.</p>
+</header>
+
+<div class="layout">
+<nav class="toc" aria-label="Índice">
+  <b>Antes de empezar</b>
+  <a href="#conceptos">Conceptos clave</a>
+  <b>Progreso</b>
+  <a href="#checkpoints">Checkpoints discretos</a>
+  <a href="#denso">Progreso denso</a>
+  <a href="#maximo">Progreso a máximo</a>
+  <a href="#vuelta">Vuelta completada</a>
+  <b>Resultado</b>
+  <a href="#meta">Posición en la meta</a>
+  <a href="#adelantar">Adelantamientos</a>
+  <a href="#posframe">Posición en cada frame</a>
+  <b>Velocidad y tiempo</b>
+  <a href="#vel">Velocidad bruta</a>
+  <a href="#velrel">Velocidad relativa</a>
+  <a href="#tiempo">Penalización por tiempo</a>
+  <b>Errores</b>
+  <a href="#muro">Choque con muro</a>
+  <a href="#offroad">Fuera de pista</a>
+  <a href="#caida">Caída / respawn</a>
+  <b>Técnica</b>
+  <a href="#mt">Miniturbo</a>
+  <a href="#setas">Uso de setas</a>
+  <a href="#trucos">Trucos en rampas</a>
+  <a href="#suave">Suavidad de mandos</a>
+  <b>Fin de episodio</b>
+  <a href="#atasco">Atasco (timeout)</a>
+  <a href="#stage">Carrera acabada sin llegar</a>
+</nav>
+
+<main>
+<h2 id="conceptos">Conceptos clave</h2>
+<p class="fam-intro">Seis ideas que aparecen en casi todas las fichas.</p>
+<div class="concepts">
+  <div class="concept"><b>Densa o escasa</b><p>Una reward densa da señal casi en cada frame; una escasa, solo en momentos puntuales (la meta). Con la densa se aprende antes, pero es más fácil que el agente la explote.</p></div>
+  <div class="concept"><b>Shaping de potencial</b><p>Si la reward es la diferencia de una función del estado, F = γΦ(s′) − Φ(s), no cambia cuál es la mejor política (Ng et al., 1999). Solo hace la señal más densa.</p></div>
+  <div class="concept"><b>Simétrica</b><p>Si perder algo resta lo mismo que ganarlo suma (un puesto, un trozo de pista), es imposible sacar puntos yendo y viniendo.</p></div>
+  <div class="concept"><b>Por flanco o por frame</b><p>Por flanco: se cobra una vez, al empezar el evento. Por frame: se cobra mientras dura. Un roce largo con el muro pesa mucho más con la segunda.</p></div>
+  <div class="concept"><b>Terminal o truncado</b><p>Terminal significa que el futuro vale 0 (la carrera acabó de verdad). Truncado significa que se corta el episodio pero el estado sí tenía valor. Confundirlos sesga la Q.</p></div>
+  <div class="concept"><b>Frameskip 4</b><p>La reward se evalúa en cada frame emulado y el agente recibe la suma de 4 frames por acción. Un término «por frame» pesa ×4 por paso del agente.</p></div>
+</div>
+
+<h2 id="fam-progreso">Progreso en la pista</h2>
+<p class="fam-intro">Todas se basan en <code>RaceCompletion</code>, un número que vale 1.0 en la salida y 4.0 en la meta, y avanza 1.0 por vuelta. Es la señal más fiable que hay.</p>
+
+<article class="card" id="checkpoints">
+  <div class="card-head"><h3>Checkpoints discretos</h3><span class="tag">En el repo</span><span class="vars">RaceCompletion</span></div>
+  <p>Se divide la carrera en 30 tramos de 0.1 y se da +1 la primera vez que se cruza cada uno. Un índice que solo avanza impide cobrar dos veces el mismo checkpoint.</p>
+<pre><span class="k">if</span> rc &gt; checkpoints[i]:
+    reward += <span class="n">1.</span>; i += <span class="n">1</span></pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A avanzar. Entre checkpoints, unos 80 frames, la reward es cero.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Poco margen. Pero no distingue ir rápido de ir lento dentro del tramo, ni castiga retroceder.</p></div>
+  </div>
+</article>
+
+<article class="card" id="denso">
+  <div class="card-head"><h3>Progreso denso</h3><span class="vars">RaceCompletion</span></div>
+  <p>En cada frame se da la diferencia de RaceCompletion multiplicada por una constante. Con k = 10, avanzar 0.1 vale +1, igual que un checkpoint, pero repartido frame a frame.</p>
+<pre>d = clip(rc - prev_rc, -<span class="n">0.01</span>, <span class="n">0.01</span>)   <span class="c"># el recorte evita saltos raros en respawns</span>
+reward += <span class="n">10</span> * d</pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A avanzar lo más rápido posible en cada momento. Es shaping de potencial con Φ = 10·RaceCompletion.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Es simétrica: retroceder resta lo mismo que sumó avanzar, así que no hay bucles rentables. Hay que comprobar que la variable no salte al cambiar de vuelta.</p></div>
+  </div>
+</article>
+
+<article class="card" id="maximo">
+  <div class="card-head"><h3>Progreso a máximo</h3><span class="vars">RaceCompletion</span></div>
+  <p>Solo se paga cuando RaceCompletion supera el máximo alcanzado hasta ahora (<i>high-water mark</i>). Es un punto intermedio entre las dos anteriores.</p>
+<pre><span class="k">if</span> rc &gt; best_rc:
+    reward += <span class="n">10</span> * (rc - best_rc); best_rc = rc</pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A avanzar con señal continua. Retroceder no se castiga directamente, solo deja de pagar hasta recuperar lo perdido.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>No se puede farmear, pero caerse o ir hacia atrás «sale gratis» salvo por el tiempo perdido.</p></div>
+  </div>
+</article>
+
+<article class="card" id="vuelta">
+  <div class="card-head"><h3>Vuelta completada</h3><span class="vars">currentLap</span></div>
+  <p>Un bonus cada vez que sube el contador de vueltas.</p>
+<pre><span class="k">if</span> lap &gt; prev_lap: reward += <span class="n">2.</span></pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A completar vueltas. Muy escasa: solo 2 eventos por carrera antes de la meta.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>No hay forma, pero aporta poco: esa información ya está dentro de RaceCompletion.</p></div>
+  </div>
+</article>
+
+<h2 id="fam-resultado">Resultado de la carrera</h2>
+<p class="fam-intro">Basadas en <code>race_position</code>, de 1 a 12. Son el objetivo real: ganar, no solo dar vueltas.</p>
+
+<article class="card" id="meta">
+  <div class="card-head"><h3>Posición en la meta</h3><span class="tag">En el repo</span><span class="vars">race_position</span></div>
+  <p>Al cruzar la meta, una reward que depende del puesto final. En el repo es (13 − posición) / 2: +6 si llegas primero, +0.5 si llegas último.</p>
+<pre><span class="k">if</span> rc &gt;= <span class="n">4.0</span>:
+    reward += (<span class="n">13</span> - pos) / <span class="n">2</span>; terminal = True</pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>Que llegar delante importa. Se puede hacer más agresiva (p. ej. +10 solo al 1.º) si lo único que cuenta es ganar.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>No puede. Su problema es que es escasa: llega una vez y al final. En el repo, además, sobrescribe (<code>=</code>) el último checkpoint en vez de sumarse.</p></div>
+  </div>
+</article>
+
+<article class="card" id="adelantar">
+  <div class="card-head"><h3>Adelantamientos</h3><span class="vars">race_position</span></div>
+  <p>En cada frame se premia ganar puestos y se castiga perderlos. Es shaping de potencial sobre la posición.</p>
+<pre>reward += <span class="n">0.2</span> * (prev_pos - pos)</pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A pasar a los CPUs durante la carrera, sin esperar a la meta para saber si lo hizo bien.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Si solo premia y no castiga, el agente se deja pasar para volver a adelantar. Tiene que ser simétrica.</p></div>
+  </div>
+</article>
+
+<article class="card" id="posframe">
+  <div class="card-head"><h3>Posición en cada frame</h3><span class="vars">race_position</span></div>
+  <p>Una reward continua según el puesto actual: estar 1.º paga un poco en cada frame, estar 12.º resta.</p>
+<pre>reward += <span class="n">0.001</span> * (<span class="n">6.5</span> - pos)</pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A ir en cabeza el mayor tiempo posible, no solo a llegar primero.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Como se acumula con el tiempo, ir en cabeza despacio puede pagar más que ir rápido. Si va en último, le compensa que el episodio acabe pronto.</p></div>
+  </div>
+</article>
+
+<h2 id="fam-vel">Velocidad y tiempo</h2>
+<p class="fam-intro">Tentadoras porque ir rápido es el objetivo, pero el entorno no lee la dirección del kart respecto a la pista. Las coordenadas están resueltas en el código pero no se leen.</p>
+
+<article class="card" id="vel">
+  <div class="card-head"><h3>Velocidad bruta</h3><span class="vars">speed</span></div>
+  <p>Premia el valor de la velocidad en cada frame.</p>
+<pre>reward += <span class="n">0.01</span> * speed</pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A acelerar y a no frenar.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Ir rápido en círculos, en contra de la pista o hacia atrás también paga. Es el ejemplo clásico de reward hacking en juegos de carreras.</p></div>
+  </div>
+</article>
+
+<article class="card" id="velrel">
+  <div class="card-head"><h3>Velocidad relativa</h3><span class="vars">speed · soft_speed_limit</span></div>
+  <p>La velocidad dividida por el límite actual del kart. El límite baja en hierba y sube con setas o turbos, así que esta medida indica si se va «a tope» según las condiciones.</p>
+<pre>reward += <span class="n">0.01</span> * speed / soft_speed_limit</pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A exprimir el kart, sin necesidad de ir por hierba para «compensar».</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>El mismo problema que la velocidad bruta: no sabe hacia dónde vas. Se puede multiplicar por un indicador de progreso (solo pagar si ΔRaceCompletion &gt; 0).</p></div>
+  </div>
+</article>
+
+<article class="card" id="tiempo">
+  <div class="card-head"><h3>Penalización por tiempo</h3><span class="vars">ninguna</span></div>
+  <p>Una pequeña resta fija en cada frame para que el agente tenga prisa.</p>
+<pre>reward -= <span class="n">0.001</span></pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A terminar antes. Con un descuento γ = 0.997 y progreso denso, gran parte de esto ya ocurre solo.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Si pesa demasiado, cuando va mal le compensa que el episodio termine cuanto antes, por ejemplo provocando el timeout.</p></div>
+  </div>
+</article>
+
+<h2 id="fam-errores">Errores de conducción</h2>
+<p class="fam-intro">Penalizaciones por cosas que hacen perder tiempo. El progreso ya las castiga de forma indirecta; estas lo hacen de forma inmediata.</p>
+
+<article class="card" id="muro">
+  <div class="card-head"><h3>Choque con muro</h3><span class="vars">wall_collide</span></div>
+  <p>Resta cuando el kart toca una pared. <code>wall_collide</code> es un bitfield (<code>m_types</code>): hay que verificar qué bit corresponde al muro antes de usarlo.</p>
+<pre>wall = wall_collide != <span class="n">0</span>
+<span class="k">if</span> wall <span class="k">and not</span> prev_wall: reward -= <span class="n">0.1</span>   <span class="c"># por flanco</span></pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>Trazadas limpias, sin rebotar en las paredes.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Si pesa mucho, el agente va despacio y lejos de todo. Cobrándola por frame, un roce largo puede costar más que perder la carrera.</p></div>
+  </div>
+</article>
+
+<article class="card" id="offroad">
+  <div class="card-head"><h3>Fuera de pista</h3><span class="vars">surfaceFlags · offroadInvincibility</span></div>
+  <p>Resta mientras el kart pisa hierba o tierra. El repo tiene la lógica (<code>isTouchingOffroad</code>), pero <code>surfaceFlags</code> nunca se lee de memoria y siempre vale <code>False</code>: hay que arreglarlo antes.</p>
+<pre><span class="k">if</span> offroad <span class="k">and</span> offroadInvincibility == <span class="n">0</span>:
+    reward -= <span class="n">0.005</span></pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A quedarse en el asfalto.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Si no se exime el uso de setas, el agente deja de aprender atajos, que pasan por hierba y son buenos.</p></div>
+  </div>
+</article>
+
+<article class="card" id="caida">
+  <div class="card-head"><h3>Caída / respawn</h3><span class="vars">respawn_timer</span></div>
+  <p>Resta cuando el kart cae fuera del circuito y empieza a reaparecer.</p>
+<pre>r = respawn_timer &gt; <span class="n">0</span>
+<span class="k">if</span> r <span class="k">and not</span> prev_r: reward -= <span class="n">0.5</span></pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A no caerse. Útil en circuitos con huecos; en Luigi Circuit hay pocos sitios donde caer.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Casi no puede. Si se usa progreso denso, la caída ya resta porque RaceCompletion retrocede.</p></div>
+  </div>
+</article>
+
+<h2 id="fam-tecnica">Técnica</h2>
+<p class="fam-intro">Premian un comportamiento concreto en lugar del resultado. Ayudan a descubrirlo antes, pero son las más fáciles de explotar.</p>
+
+<article class="card" id="mt">
+  <div class="card-head"><h3>Miniturbo</h3><span class="vars">mt_boost_timer · allmt</span></div>
+  <p>Un bonus cuando se dispara un miniturbo al soltar un derrape. Es la técnica clave para ir rápido en este juego.</p>
+<pre><span class="k">if</span> mt_boost_timer &gt; <span class="n">0</span> <span class="k">and</span> prev_mt == <span class="n">0</span>:
+    reward += <span class="n">0.1</span> * anneal(step)   <span class="c"># baja a 0 con el tiempo</span></pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A derrapar y cargar miniturbos. Sin ella puede tardar mucho en descubrirlo.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Derrapar en zigzag por las rectas para cobrar el bonus. Por eso suele usarse con annealing: fuerte al principio y a 0 más adelante.</p></div>
+  </div>
+</article>
+
+<article class="card" id="setas">
+  <div class="card-head"><h3>Uso de setas</h3><span class="vars">mushroomCount · mush_and_boost</span></div>
+  <p>Premia gastar una seta, detectado porque baja <code>mushroomCount</code>.</p>
+<pre><span class="k">if</span> mushrooms &lt; prev_mushrooms: reward += <span class="n">0.2</span></pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A usar el objeto. En el espacio de acciones actual el botón de objeto no está mapeado, así que habría que añadirlo.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Gastarlas nada más tenerlas, aunque no sirvan. Si una seta sirve, el progreso ya lo paga.</p></div>
+  </div>
+</article>
+
+<article class="card" id="trucos">
+  <div class="card-head"><h3>Trucos en rampas</h3><span class="vars">trickableTimer · airtime · trick_cooldown</span></div>
+  <p>Premia hacer un truco en el aire, que da un pequeño impulso al aterrizar.</p>
+<pre><span class="k">if</span> trick_cooldown &gt; <span class="n">0</span> <span class="k">and</span> prev_tc == <span class="n">0</span>: reward += <span class="n">0.1</span></pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A pulsar truco en las rampas. Requiere añadir la acción (cruceta) al espacio de acciones.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Buscar rampas o baches que no le convienen para cobrar el bonus. Si premias el tiempo en el aire en vez del truco, saltará todo lo que pueda.</p></div>
+  </div>
+</article>
+
+<article class="card" id="suave">
+  <div class="card-head"><h3>Suavidad de mandos</h3><span class="vars">acción anterior</span></div>
+  <p>Resta cuando el stick cambia bruscamente entre pasos (por ejemplo, de −1 a +1). No depende de la memoria del juego, solo de las acciones.</p>
+<pre>reward -= <span class="n">0.01</span> * abs(stickX - prev_stickX)</pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>Una conducción menos nerviosa y más «humana», útil si vas a enseñar el vídeo.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>No hace trampa, pero puede quitarle precisión en curvas cerradas. No ayuda a ganar: es una preferencia estética.</p></div>
+  </div>
+</article>
+
+<h2 id="fam-fin">Fin del episodio</h2>
+<p class="fam-intro">Qué pasa cuando el episodio acaba sin llegar a la meta. Importa tanto el valor como si se marca terminal o truncado.</p>
+
+<article class="card" id="atasco">
+  <div class="card-head"><h3>Atasco (timeout)</h3><span class="tag">En el repo</span><span class="vars">RaceCompletion · contador de frames</span></div>
+  <p>Si pasan 700 frames (unos 12 s) sin avanzar, el episodio se corta con −1. En el repo se cuenta desde el último checkpoint y se marca como terminal.</p>
+<pre><span class="k">if</span> frames_since_progress &gt; <span class="n">700</span>:
+    reward -= <span class="n">1.</span>; trun = True   <span class="c"># el repo usa terminal = True</span></pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>A no quedarse atascado contra una pared o dando vueltas. Además ahorra tiempo de entrenamiento.</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>Con una penalización por tiempo fuerte, el agente puede preferir provocar el timeout. Marcarlo como terminal le enseña que ese estado vale 0, que no es cierto.</p></div>
+  </div>
+</article>
+
+<article class="card" id="stage">
+  <div class="card-head"><h3>Carrera acabada sin llegar</h3><span class="tag">En el repo</span><span class="vars">stage</span></div>
+  <p>Cuando <code>stage == 4</code> la carrera ha terminado (por ejemplo, porque los CPUs ya acabaron y salta el final) sin que el agente cruce la meta. Se da −1 y se termina.</p>
+<pre><span class="k">elif</span> stage == <span class="n">4</span>: reward -= <span class="n">1.</span>; terminal = True</pre>
+  <div class="grid2">
+    <div><span class="k">Qué aprende</span><p>Que no terminar es peor que terminar último (−1 frente a +0.5).</p></div>
+    <div class="trap"><span class="k">Cómo puede hacer trampa</span><p>No puede. Es terminal de verdad: la carrera se acabó.</p></div>
+  </div>
+</article>
+</main>
+</div>
+
+<footer>
+  Basado en <code>DolphinScript.py</code>, <code>DolphinEnv.py</code> y <code>BTR.py</code> de <a href="https://github.com/VIPTankz/Wii-RL">github.com/VIPTankz/Wii-RL</a>, leídos el 23-11-2026. Los coeficientes de los ejemplos son orientativos y no se han probado en entrenamiento.
+</footer>
+</div>
+</body>
+</html>
