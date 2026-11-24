@@ -1,0 +1,165 @@
+# ESTRATEGIA — Fases de aprendizaje (Mario Kart Wii, BTR)
+
+Documento en construcción: se va rellenando fase a fase según lo que se define. Lo marcado como **PENDIENTE** aún no está decidido.
+
+## Objetivo
+
+1. Primero: **ganar la carrera** (Luigi Circuit, 150cc, CPUs difíciles).
+2. Después, una vez ganada de forma fiable: **conseguir el mejor tiempo**.
+
+**Hardware:** GPU ≥ RTX 3080.
+**Enfoque:** currículo por fases; cada fase define qué rewards se usan y cuándo se pasa a la siguiente.
+**Catálogo de rewards posibles:** `wii-rl-rewards-posibles.html`.
+
+## Decisión transversal: acción de objeto disponible desde el principio
+
+El botón de objeto forma parte del espacio de acciones desde la fase 1, aunque no se premie su uso hasta la fase 4. Motivo: la capa de salida de la red tiene una neurona por acción, y así no hay que ampliarla ni arriesgar el warm start entre fases.
+
+- Hoy hay 40 acciones (stick × R × Up × L). Si el botón de objeto es una dimensión nueva, pasan a 80.
+- Para mantener compatibles los índices antiguos, el factor nuevo debería ser el de mayor peso al codificar (`acción // 40`).
+- **Pendiente de comprobar al implementar:** qué hace hoy el botón `L` (podría ser ya el de objeto, y entonces no hay que añadir nada) y qué botón usa Mario Kart Wii con el mando GC para usar objetos.
+
+---
+
+## Fase 1 — Aprender a avanzar sin chocar ni quedarse atascado
+
+El modelo parte de cero y "tonto". Meta de la fase: que avance por la pista, sin chocar contra las paredes y sin quedarse atascado.
+
+| Elemento | Decisión |
+|---|---|
+| Avanzar | Reward por **«Progreso a máximo»**: solo se paga cuando `RaceCompletion` supera el máximo alcanzado hasta ahora. Ir y venir en bucle no da nada. |
+| No avanzar | **Penalización pequeña por frame** cuando `RaceCompletion` no sube respecto al frame anterior (con un umbral pequeño por el ruido). Ir marcha atrás cuesta lo mismo que estar parado. Cubre también ir en sentido contrario a la pista. |
+| Retroceder | No resta por sí mismo el progreso ganado; simplemente deja de sumar (y paga la penalización de "no avanzar"). |
+| Atasco | **Timeout de 700 frames** sin avanzar: `-1` y fin de episodio (terminal). Es el valor actual del repo. |
+| Choque con muro | **Penalización por flanco** (una sola vez al empezar el roce con la pared), usando `wall_collide`. |
+
+### Descartado en esta fase
+- Penalización por salirse de la pista (offroad).
+- Reward por velocidad bruta.
+- Penalización específica por velocidad = 0 (sustituida por la de "no avanzar" medida por progreso).
+
+### Valores iniciales (a ajustar con los primeros entrenamientos)
+- Progreso a máximo: `k = 10` sobre `RaceCompletion` (avanzar 0.1 ≈ +1, como un checkpoint actual).
+- Muro: `-0.1` por flanco.
+- No avanzar: `-0.002` por frame. Con frameskip 4, un término por frame pesa ×4 por acción del agente.
+
+### Puntos a comprobar al implementar
+- `wall_collide` es un bitfield (`m_types`): verificar qué bit corresponde realmente al muro antes de usarlo.
+- Aplicar la penalización de "no avanzar" solo cuando la cuenta atrás (`countdownTimer`) haya terminado; no castigar la salida.
+- Comprobar que `RaceCompletion` no salta al cambiar de vuelta ni en respawns.
+- Vigilar que la suma de penalizaciones durante un atasco no supere el `-1` del timeout.
+
+### Criterio de paso a la fase 2
+Medido en evaluación (`--eval_envs 10`, sin exploración), desde savestates con salidas distintas:
+
+- **Vuelta completa:** ≥ 80 % de los episodios llegan a `RaceCompletion ≥ 2.0`.
+- **Atascos:** < 10 % de los episodios terminan por el timeout de 700 frames.
+- **Choques:** choques con muro por vuelta a la baja (umbral fijo pendiente de ver los valores reales).
+- **Estabilidad:** se cumple en ≥ 3 evaluaciones seguidas.
+
+Si a ~5M pasos no hay mejora clara, revisar el diseño de la reward antes de entrenar más.
+
+---
+
+## Fase 2 — Completar la carrera entera (3 vueltas)
+
+Parte del modelo de la fase 1 (warm start). Meta de la fase: pasar de una vuelta limpia a terminar la carrera completa de forma consistente.
+
+| Elemento | Decisión |
+|---|---|
+| Base | Se mantiene todo lo de la fase 1: progreso a máximo, penalización por no avanzar, timeout de 700 frames y penalización por choque con muro. |
+| Vuelta completada | **Bonus por flanco** (una vez al cruzar cada vuelta). |
+| Meta | **Reward al cruzar la meta** (`RaceCompletion ≥ 4.0`) y fin de episodio (terminal). Valor del repo: `(13 - posición) / 2` (1º = +6, 12º = +0.5). Primer contacto con la posición, sin exigir ganar todavía. |
+| Carrera acabada sin llegar a meta | `-1` y terminal (`race_stage == 4`), como en el repo. |
+
+### Componente de velocidad (implícito)
+No se añade ninguna reward de velocidad en esta fase. Aun así, la velocidad entra de forma indirecta:
+- La reward de meta depende de la posición, y la posición depende de lo rápido que se vaya frente a las CPUs.
+- La penalización por no avanzar y el descuento (`discount 0.997`) hacen que tardar más cueste algo.
+
+Es una presión débil. La optimización explícita del tiempo queda para una fase posterior.
+
+### Valores iniciales (a ajustar)
+- Bonus por vuelta completada: **+2** por flanco.
+- Meta: `(13 - posición) / 2`, **sumada** al resto de la reward del paso (no sobrescribe, a diferencia del repo).
+
+### Puntos a comprobar al implementar
+- Mantener la escala total de reward en un orden de magnitud parecido al de la fase 1 (un checkpoint actual vale +1, unas 30 por carrera). Si se dispara, se desajusta la Q ya aprendida.
+- En el repo, la reward de meta **sobrescribe** `reward` (`=`, no `+=`). Aquí se decidió **sumarla**: cambiar ese `=` por `+=` en `get_reward_terminal_trun`.
+- Comprobar que `currentLap` y `RaceCompletion` cambian bien al cruzar cada vuelta, para disparar el bonus una sola vez.
+
+### Criterio de paso a la fase 3
+Medido en evaluación (`--eval_envs 10`, sin exploración):
+- ≥ 90 % de las carreras llegan a meta (`RaceCompletion ≥ 4.0`).
+- Atascos < 5 %.
+- Se cumple en ≥ 3 evaluaciones seguidas.
+
+---
+
+## Fase 3 — Ganar la carrera
+
+Parte del modelo de la fase 2 (warm start). Meta: pasar de terminar la carrera a ganarla. Con la reward de meta actual, `(13 - posición) / 2`, ganar apenas se distingue de quedar segundo (+6 frente a +5.5); esta fase refuerza esa diferencia.
+
+| Elemento | Decisión |
+|---|---|
+| Base | Se mantiene todo lo de las fases 1 y 2. |
+| Bonus por quedar 1º | **+4** sumado en meta (el 1º vale +10 frente a +5.5 del 2º). |
+| Adelantamientos | **Por flanco y simétricos:** +0.3 al ganar un puesto, -0.3 al perderlo. Sin posibilidad de farmear yendo y viniendo, y pequeño frente al +1 de los checkpoints para no dominar al progreso. |
+
+### Descartado en esta fase
+- Posición como reward densa en cada frame: señal más fuerte y más fácil de explotar; los adelantamientos por flanco cubren lo mismo con menos riesgo.
+
+### Entrenamiento
+- Warm start desde el modelo de la fase 2.
+- Reducir `lr` (p. ej. 1e-4 → 5e-5) y mantener la exploración baja.
+- Evaluar desde todos los savestates, incluidos los que salen en última posición.
+
+### Riesgos a vigilar
+- Que el agente se vuelva agresivo y choque con las CPUs o arriesgue en exceso para adelantar. Seguir midiendo choques por vuelta.
+
+### Criterio de paso a la fase 4
+Medido en evaluación, sin exploración:
+- ≥ 80 % de victorias sobre ≥ 50 carreras, repartidas entre todos los savestates.
+- ≥ 90 % de carreras terminadas.
+- Se cumple en ≥ 3 evaluaciones seguidas.
+
+---
+
+## Fase 4 — Mejor tiempo (con objetos)
+
+**PENDIENTE de definir.** Decidido hasta ahora:
+- La **reward** por usar objetos (setas) entra en esta fase.
+- La **acción** de objeto está disponible **desde la fase 1** (ver «Decisión transversal»), así que no hay que ampliar la red más adelante.
+- Resto de la fase (reward de tiempo, bonus por tiempo en meta, valores, criterio de paso): **PENDIENTE**.
+
+---
+
+## PENDIENTE: cambios de código
+
+Nada de esto está implementado todavía; la estrategia está definida solo en este documento. Se hará más adelante. Basado en `DolphinScript.py`, `DolphinEnv.py` y los argumentos de `BTR.py` (de `BTR.py` no se ha revisado el resto).
+
+**`DolphinScript.py`**
+- Progreso a máximo: sustituye a los checkpoints discretos; guardar el máximo de `RaceCompletion` por episodio.
+- No avanzar: penalización por frame cuando `RaceCompletion` no sube, solo tras terminar `countdownTimer`.
+- Timeout de 700 frames: hoy cuenta frames sin cruzar un checkpoint (`frames_since_chkpt`); reescribirlo como frames sin batir el máximo.
+- Choque con muro: leer `wall_collide`, comprobar qué bit es el muro y cobrar por flanco (guardar el estado previo).
+- Bonus por vuelta (+2): detectar el cambio de `currentLap`.
+- Meta: cambiar `=` por `+=` y añadir el bonus por quedar 1º (+4).
+- Adelantamientos: guardar `race_position` previo y comparar (±0.3).
+- Acción de objeto: ampliar `define_action_space` y `apply_action` (40 → 80 acciones, o menos si `L` ya es el botón de objeto).
+
+**`DolphinEnv.py`**
+- El espacio de acciones está fijado en `Discrete(40)`; ajustarlo.
+
+**Selección de fase**
+- Hoy la reward es única. Hace falta un mecanismo para activar las rewards por fase. Como el script corre dentro de Dolphin, decidir cómo se le pasa la configuración (parámetro, fichero…).
+
+**`BTR.py`** (por comprobar)
+- Que se pueda continuar desde un modelo guardado (warm start entre fases).
+- Que la capa de salida tome el número de acciones del entorno y no un 40 fijo.
+- Métricas de evaluación de los criterios de paso: % de vueltas, victorias, carreras terminadas, atascos y choques por vuelta.
+
+**Por comprobar en general**
+- Qué hace hoy el botón `L` y cuál es el botón de objeto del mando GC en Mario Kart Wii.
+- Qué bit de `wall_collide` es el del muro.
+- Que `RaceCompletion` y `currentLap` no saltan al cambiar de vuelta ni en respawns.
