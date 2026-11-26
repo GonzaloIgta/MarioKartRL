@@ -58,7 +58,7 @@ Medido en evaluación (`--eval_envs 10`, sin exploración), desde savestates con
 - **Choques:** media de choques con muro por vuelta ≤ **tope de choques** (umbral decreciente, ver abajo).
 - **Estabilidad:** se cumple en ≥ 3 evaluaciones seguidas.
 
-#### Tope de choques decreciente (PROPUESTA)
+#### Tope de choques decreciente (decidido)
 El tope empieza siendo permisivo y se va endureciendo a medida que el modelo completa vueltas:
 
 ```
@@ -69,7 +69,7 @@ tope = max(2, 50 − V)
 - `V`: vueltas completadas acumuladas en las evaluaciones de la fase 1 (cada vez que un episodio de evaluación cruza una vuelta, `V` sube en 1). Nunca baja, así que el tope solo puede bajar.
 - Empieza en **50**, baja **1 por cada vuelta completada** y se queda en un mínimo de **2 choques por vuelta**.
 - Ejemplo: con `--eval_envs 10` y un 80 % de vueltas completadas, cada evaluación suma unas 8 vueltas, así que el tope llega al mínimo tras unas 6 evaluaciones buenas.
-- Los valores (50, 1 por vuelta, mínimo 2) son iniciales; ajustarlos al ver cuántos choques hace el modelo en las primeras evaluaciones.
+- Valores decididos: 50 de inicio, -1 por vuelta, mínimo 2. Se pueden ajustar al ver cuántos choques hace el modelo en las primeras evaluaciones.
 
 Si a ~5M pasos no hay mejora clara, revisar el diseño de la reward antes de entrenar más.
 
