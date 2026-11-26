@@ -41,21 +41,35 @@ El modelo parte de cero y "tonto". Meta de la fase: que avance por la pista, sin
 ### Valores iniciales (a ajustar con los primeros entrenamientos)
 - Progreso a máximo: `k = 10` sobre `RaceCompletion` (avanzar 0.1 ≈ +1, como un checkpoint actual).
 - Muro: `-0.1` por flanco.
-- No avanzar: `-0.002` por frame. Con frameskip 4, un término por frame pesa ×4 por acción del agente.
+- No avanzar: `-0.001` por frame. Con frameskip 4, un término por frame pesa ×4 por acción del agente.
+  - Un atasco completo suma `700 × -0.001 = -0.7`, por debajo del `-1` del timeout. Antes era `-0.002` (`-1.4`), que pesaba más que el propio timeout.
 
 ### Puntos a comprobar al implementar
 - `wall_collide` es un bitfield (`m_types`): verificar qué bit corresponde realmente al muro antes de usarlo.
 - Aplicar la penalización de "no avanzar" solo cuando la cuenta atrás (`countdownTimer`) haya terminado; no castigar la salida.
 - Comprobar que `RaceCompletion` no salta al cambiar de vuelta ni en respawns.
-- Vigilar que la suma de penalizaciones durante un atasco no supere el `-1` del timeout.
+- Vigilar que la suma de penalizaciones durante un atasco no supere el `-1` del timeout (con `-0.001` por frame suma `-0.7`; si se cambia el valor o el timeout, recalcularlo).
 
 ### Criterio de paso a la fase 2
 Medido en evaluación (`--eval_envs 10`, sin exploración), desde savestates con salidas distintas:
 
 - **Vuelta completa:** ≥ 80 % de los episodios llegan a `RaceCompletion ≥ 2.0`.
 - **Atascos:** < 10 % de los episodios terminan por el timeout de 700 frames.
-- **Choques:** choques con muro por vuelta a la baja (umbral fijo pendiente de ver los valores reales).
+- **Choques:** media de choques con muro por vuelta ≤ **tope de choques** (umbral decreciente, ver abajo).
 - **Estabilidad:** se cumple en ≥ 3 evaluaciones seguidas.
+
+#### Tope de choques decreciente (PROPUESTA)
+El tope empieza siendo permisivo y se va endureciendo a medida que el modelo completa vueltas:
+
+```
+tope = max(2, 50 − V)
+```
+
+- `tope`: máximo de choques con muro por vuelta permitido para dar el criterio por cumplido.
+- `V`: vueltas completadas acumuladas en las evaluaciones de la fase 1 (cada vez que un episodio de evaluación cruza una vuelta, `V` sube en 1). Nunca baja, así que el tope solo puede bajar.
+- Empieza en **50**, baja **1 por cada vuelta completada** y se queda en un mínimo de **2 choques por vuelta**.
+- Ejemplo: con `--eval_envs 10` y un 80 % de vueltas completadas, cada evaluación suma unas 8 vueltas, así que el tope llega al mínimo tras unas 6 evaluaciones buenas.
+- Los valores (50, 1 por vuelta, mínimo 2) son iniciales; ajustarlos al ver cuántos choques hace el modelo en las primeras evaluaciones.
 
 Si a ~5M pasos no hay mejora clara, revisar el diseño de la reward antes de entrenar más.
 
@@ -158,6 +172,7 @@ Nada de esto está implementado todavía; la estrategia está definida solo en e
 - Que se pueda continuar desde un modelo guardado (warm start entre fases).
 - Que la capa de salida tome el número de acciones del entorno y no un 40 fijo.
 - Métricas de evaluación de los criterios de paso: % de vueltas, victorias, carreras terminadas, atascos y choques por vuelta.
+- Contador `V` de vueltas completadas en evaluación (fase 1) para calcular el tope de choques decreciente.
 
 **Por comprobar en general**
 - Qué hace hoy el botón `L` y cuál es el botón de objeto del mando GC en Mario Kart Wii.
