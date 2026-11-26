@@ -118,7 +118,7 @@ Parte del modelo de la fase 2 (warm start). Meta: pasar de terminar la carrera a
 |---|---|
 | Base | Se mantiene todo lo de las fases 1 y 2. |
 | Bonus por quedar 1º | **+4** sumado en meta (el 1º vale +10 frente a +5.5 del 2º). |
-| Adelantamientos | **Por flanco y simétricos:** +0.3 al ganar un puesto, -0.3 al perderlo. Sin posibilidad de farmear yendo y viniendo, y pequeño frente al +1 de los checkpoints para no dominar al progreso. |
+| Adelantamientos | **Por flanco y asimétricos:** +0.3 al ganar un puesto, **-0.5** al perderlo. Perder un puesto cuesta más de lo que da recuperarlo, así que adelantar y dejarse adelantar en bucle sale a pérdida. Pequeño frente al +1 de los checkpoints para no dominar al progreso. |
 
 ### Descartado en esta fase
 - Posición como reward densa en cada frame: señal más fuerte y más fácil de explotar; los adelantamientos por flanco cubren lo mismo con menos riesgo.
@@ -141,10 +141,45 @@ Medido en evaluación, sin exploración:
 
 ## Fase 4 — Mejor tiempo (con objetos)
 
-**PENDIENTE de definir.** Decidido hasta ahora:
-- La **reward** por usar objetos (setas) entra en esta fase.
-- La **acción** de objeto está disponible **desde la fase 1** (ver «Decisión transversal»), así que no hay que ampliar la red más adelante.
-- Resto de la fase (reward de tiempo, bonus por tiempo en meta, valores, criterio de paso): **PENDIENTE**.
+Parte del modelo de la fase 3 (warm start). Meta: bajar el tiempo de carrera sin dejar de ganar, usando bien los objetos (atacar y defenderse). Se mantiene todo lo de las fases 1, 2 y 3.
+
+| Elemento | Decisión |
+|---|---|
+| Premio por vuelta | Al cerrar cada vuelta, premio **proporcional a lo que baje del tiempo de vuelta medio de referencia**. La referencia es el tiempo medio de vuelta al final de la fase 3 y se actualiza cada vez que mejora en evaluación. No se compara con la vuelta anterior, porque la 1ª vuelta lleva la salida y siempre es más lenta. |
+| Premio de tiempo total | Al llegar a meta, premio proporcional a lo que baje del **tiempo medio de carrera de la fase 3**. |
+| Usar setas | **Sin premio directo.** Un premio por seta haría que las gastara nada más cogerlas. El premio de tiempo ya enseña a guardarlas para usarlas donde más renten (atajos). |
+| Golpear a una CPU | **+0.3** si una CPU empieza a girar en los **2 s** siguientes a que el agente lance un objeto. Una sola vez por objeto lanzado. |
+| Ser golpeado | **-0.3** cada vez que el agente es golpeado (su kart empieza a girar o cae). Por flanco. |
+| Defensa | Sin premio directo por llevar un objeto detrás. Con el castigo por ser golpeado debe aprender solo a esquivar, llevar plátano o concha detrás, usar los triples y guardar uno para romper una concha roja (lanzándolo hacia atrás cuando salga el aviso). |
+
+### Observación extra
+A 140×75 en escala de grises el agente no distinguirá qué objeto lleva ni el aviso de concha roja. Se añaden a la observación, leídos de memoria:
+- Objeto que lleva (tipo y cantidad, para los triples).
+- Aviso de concha roja (o de objeto que viene a por él).
+
+### Acciones
+- Comprobar si las 40 acciones actuales permiten **stick abajo + objeto** (lanzar hacia atrás). Si no, añadir esa combinación.
+
+### Valores iniciales (a ajustar)
+- Premios de tiempo: escala por definir, del orden del bonus por vuelta (+2) para no desajustar la Q aprendida.
+- Golpear CPU: +0.3. Ser golpeado: -0.3.
+
+### Puntos a comprobar al implementar
+- Localizar en memoria el estado de giro de las CPUs (o, si existe, quién lanzó el objeto que las golpea), para el +0.3.
+- Localizar el estado de giro o caída del kart del agente, para el -0.3.
+- Localizar el objeto que lleva el agente, su cantidad y el aviso de concha roja.
+- Localizar el tiempo de vuelta y el tiempo total de carrera.
+
+### Criterio de fin
+Medido en evaluación, sin exploración:
+- El tiempo medio de carrera **deja de mejorar en 3 evaluaciones seguidas**.
+- Sin bajar en ningún momento del **80 % de victorias**.
+
+---
+
+## Antes de entrenar
+- **Programar la evaluación greedy** (sin exploración): todos los criterios de paso se miden con ella y hoy no existe en `BTR.py`.
+- **Entrenar también con la recompensa original del repo** como base de comparación, para saber si el currículo por fases mejora de verdad.
 
 ---
 
@@ -159,7 +194,9 @@ Nada de esto está implementado todavía; la estrategia está definida solo en e
 - Choque con muro: leer `wall_collide`, comprobar qué bit es el muro y cobrar por flanco (guardar el estado previo).
 - Bonus por vuelta (+2): detectar el cambio de `currentLap`.
 - Meta: cambiar `=` por `+=` y añadir el bonus por quedar 1º (+4).
-- Adelantamientos: guardar `race_position` previo y comparar (±0.3).
+- Adelantamientos: guardar `race_position` previo y comparar (+0.3 al ganar puesto, -0.5 al perderlo).
+- Fase 4: premios de tiempo por vuelta y en meta frente a la referencia, +0.3 por golpear CPU, -0.3 por ser golpeado.
+- Fase 4: añadir a la observación el objeto que lleva (y cantidad) y el aviso de concha roja.
 - Acción de objeto: ampliar `define_action_space` y `apply_action` (40 → 80 acciones, o menos si `L` ya es el botón de objeto).
 
 **`DolphinEnv.py`**
@@ -173,8 +210,10 @@ Nada de esto está implementado todavía; la estrategia está definida solo en e
 - Que la capa de salida tome el número de acciones del entorno y no un 40 fijo.
 - Métricas de evaluación de los criterios de paso: % de vueltas, victorias, carreras terminadas, atascos y choques por vuelta.
 - Contador `V` de vueltas completadas en evaluación (fase 1) para calcular el tope de choques decreciente.
+- Evaluación greedy y tiempos de referencia (vuelta media y carrera media) para la fase 4.
 
 **Por comprobar en general**
 - Qué hace hoy el botón `L` y cuál es el botón de objeto del mando GC en Mario Kart Wii.
 - Qué bit de `wall_collide` es el del muro.
+- Direcciones de memoria de la fase 4: giro de CPUs, giro/caída del agente, objeto que lleva, aviso de roja y tiempos de vuelta.
 - Que `RaceCompletion` y `currentLap` no saltan al cambiar de vuelta ni en respawns.
