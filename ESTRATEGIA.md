@@ -32,9 +32,17 @@ El modelo parte de cero y "tonto". Meta de la fase: que avance por la pista, sin
 | Retroceder | No resta por sí mismo el progreso ganado; simplemente deja de sumar (y paga la penalización de "no avanzar"). |
 | Atasco | **Timeout de 700 frames** sin avanzar: `-1` y fin de episodio (terminal). Es el valor actual del repo. |
 | Choque con muro | **Penalización por flanco** (una sola vez al empezar el roce con la pared), usando `wall_collide`. |
+| Fuera de pista | **Penalización pequeña por frame** mientras las ruedas pisan hierba, tierra u otro terreno lento (offroad). Solo con la carrera en marcha. |
+| Caída al vacío | **Penalización por flanco** al caerse de la pista (una vez por caída, al empezar). Mientras reaparece, además, sigue sumando la penalización de "no avanzar". |
+| Mala salida | **Penalización única** si al empezar la carrera el agente no arranca: acelerar antes de tiempo hace que el kart se quede trompeando en la salida. |
+
+### Salida
+Hoy solo 1 de los 8 savestates (s01) empieza antes de la salida, así que el agente casi no la practica.
+- **Grabar savestates en la cuenta atrás** (intro o cuenta atrás), en carreras distintas para que cambie la semilla. En la fase 1, que sean ~20–25 % de los arranques.
+- **Detección de mala salida:** cuando la carrera empieza (`stage` pasa a 2), si a los **90 frames (1,5 s)** el agente no ha avanzado un mínimo de `RaceCompletion`, se aplica la penalización una sola vez. Una salida normal ya ha avanzado en ese tiempo; una salida quemada, no.
+- La penalización por "no avanzar" también empieza a contar desde `stage == 2`, así que una mala salida ya cuesta algo sin el término explícito. El término explícito la hace más visible.
 
 ### Descartado en esta fase
-- Penalización por salirse de la pista (offroad).
 - Reward por velocidad bruta.
 - Penalización específica por velocidad = 0 (sustituida por la de "no avanzar" medida por progreso).
 
@@ -43,12 +51,18 @@ El modelo parte de cero y "tonto". Meta de la fase: que avance por la pista, sin
 - Muro: `-0.1` por flanco.
 - No avanzar: `-0.001` por frame. Con frameskip 4, un término por frame pesa ×4 por acción del agente.
   - Un atasco completo suma `700 × -0.001 = -0.7`, por debajo del `-1` del timeout. Antes era `-0.002` (`-1.4`), que pesaba más que el propio timeout.
+- Fuera de pista: `-0.001` por frame, **sin sumarse** a la de "no avanzar": si en ese frame ya se cobra la de no avanzar, no se cobra la de fuera de pista. Así un atasco en la hierba sigue sumando `-0.7` como máximo. Como referencia, conducir bien da unos `+0.005` por frame de progreso (10 por vuelta de ~2000 frames), así que ir por la hierba quita ~20 % de lo que se gana avanzando, aparte de lo que se pierde por ir más lento.
+- Caída al vacío: `-0.5` por caída.
+- Mala salida: `-0.5`, una vez por carrera.
 
 ### Puntos a comprobar al implementar
 - `wall_collide` es un bitfield (`m_types`): verificar qué bit corresponde realmente al muro antes de usarlo.
 - Aplicar la penalización de "no avanzar" solo cuando la cuenta atrás (`countdownTimer`) haya terminado; no castigar la salida.
 - Comprobar que `RaceCompletion` no salta al cambiar de vuelta ni en respawns.
 - Vigilar que la suma de penalizaciones durante un atasco no supere el `-1` del timeout (con `-0.001` por frame suma `-0.7`; si se cambia el valor o el timeout, recalcularlo).
+- Fuera de pista: localizar en memoria el tipo de suelo que pisan las ruedas (en los datos de colisión del kart). En Mario Kart Wii el terreno lento son los tipos de colisión de offroad débil, normal y fuerte. Comprobarlo en Dolphin conduciendo a mano por hierba y por asfalto.
+- Caída al vacío: usar el flanco de `bitfield0 & 0x10` ("fuera de pista antes de reaparecer", ver REVISION_ESTRATEGIA.md). Comprobar en Dolphin que se activa al caer y no en otros casos.
+- Mala salida: comprobar cuánto avanza `RaceCompletion` en 90 frames con una salida normal y con una quemada, y fijar el umbral entre los dos.
 
 ### Criterio de paso a la fase 2
 Medido en evaluación (`--eval_envs 10`, sin exploración), desde savestates con salidas distintas:
@@ -148,6 +162,7 @@ Parte del modelo de la fase 3 (warm start). Meta: bajar el tiempo de carrera sin
 | Premio por vuelta | Al cerrar cada vuelta, premio **proporcional a lo que baje del tiempo de vuelta medio de referencia**. La referencia es el tiempo medio de vuelta al final de la fase 3 y se actualiza cada vez que mejora en evaluación. No se compara con la vuelta anterior, porque la 1ª vuelta lleva la salida y siempre es más lenta. |
 | Premio de tiempo total | Al llegar a meta, premio proporcional a lo que baje del **tiempo medio de carrera de la fase 3**. |
 | Usar setas | **Sin premio directo.** Un premio por seta haría que las gastara nada más cogerlas. El premio de tiempo ya enseña a guardarlas para usarlas donde más renten (atajos). |
+| Fuera de pista con turbo | **No se cobra la penalización de fuera de pista** mientras dura el turbo de una seta o una estrella. Los atajos atraviesan hierba y, con turbo, no se pierde velocidad. Sin esta excepción el agente aprendería a evitarlos. |
 | Golpear a una CPU | **+0.3** si una CPU empieza a girar en los **2 s** siguientes a que el agente lance un objeto. Una sola vez por objeto lanzado. |
 | Ser golpeado | **-0.3** cada vez que el agente es golpeado (su kart empieza a girar o cae). Por flanco. |
 | Defensa | Sin premio directo por llevar un objeto detrás. Con el castigo por ser golpeado debe aprender solo a esquivar, llevar plátano o concha detrás, usar los triples y guardar uno para romper una concha roja (lanzándolo hacia atrás cuando salga el aviso). |
@@ -192,6 +207,9 @@ Nada de esto está implementado todavía; la estrategia está definida solo en e
 - No avanzar: penalización por frame cuando `RaceCompletion` no sube, solo tras terminar `countdownTimer`.
 - Timeout de 700 frames: hoy cuenta frames sin cruzar un checkpoint (`frames_since_chkpt`); reescribirlo como frames sin batir el máximo.
 - Choque con muro: leer `wall_collide`, comprobar qué bit es el muro y cobrar por flanco (guardar el estado previo).
+- Fuera de pista: leer el tipo de suelo bajo las ruedas y cobrar por frame, sin sumarlo a la de no avanzar. En fase 4, no cobrarla con turbo de seta o estrella.
+- Caída al vacío: flanco de `bitfield0 & 0x10`.
+- Mala salida: guardar `RaceCompletion` al pasar `stage` a 2 y comparar a los 90 frames.
 - Bonus por vuelta (+2): detectar el cambio de `currentLap`.
 - Meta: cambiar `=` por `+=` y añadir el bonus por quedar 1º (+4).
 - Adelantamientos: guardar `race_position` previo y comparar (+0.3 al ganar puesto, -0.5 al perderlo).
@@ -215,5 +233,7 @@ Nada de esto está implementado todavía; la estrategia está definida solo en e
 **Por comprobar en general**
 - Qué hace hoy el botón `L` y cuál es el botón de objeto del mando GC en Mario Kart Wii.
 - Qué bit de `wall_collide` es el del muro.
+- Dirección del tipo de suelo bajo las ruedas (offroad) y del estado de turbo de seta o estrella.
+- Grabar savestates en la cuenta atrás para practicar la salida.
 - Direcciones de memoria de la fase 4: giro de CPUs, giro/caída del agente, objeto que lleva, aviso de roja y tiempos de vuelta.
 - Que `RaceCompletion` y `currentLap` no saltan al cambiar de vuelta ni en respawns.
