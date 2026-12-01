@@ -1168,6 +1168,9 @@ def main():
     parser.add_argument('--layer_norm', type=int, default=0)
     parser.add_argument('--eps_steps', type=int, default=2000000)
     parser.add_argument('--eps_disable', type=int, default=1)
+    # replay buffer size in transitions. Frame storage is 1.25x this (75x140 uint8 each, ~10.5KB):
+    # 1048576 ≈ 13.8GB of RAM, 524288 ≈ 6.9GB (use this on 16GB machines)
+    parser.add_argument('--mem_size', type=int, default=1048576)
 
     args = parser.parse_args()
 
@@ -1261,7 +1264,8 @@ def main():
                   model_size=model_size, linear_size=linear_size, ncos=ncos, replay_period=replay_period,
                   framestack=framestack, per_alpha=per_alpha, layer_norm=layer_norm,
                   eps_steps=eps_steps, eps_disable=eps_disable, n=nstep,
-                  munch_alpha=munch_alpha, grad_clip=grad_clip, imagex=140, imagey=75, spi=spi)
+                  munch_alpha=munch_alpha, grad_clip=grad_clip, imagex=140, imagey=75, spi=spi,
+                  max_mem_size=args.mem_size)
 
     scores_temp = []
     steps = 0
