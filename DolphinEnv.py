@@ -101,6 +101,12 @@ class DolphinEnv:
 
         self.project_folder = Path(project_folder) if not isinstance(project_folder, Path) else project_folder
         self.games_folder = Path(games_folder) if not isinstance(games_folder, Path) else games_folder
+
+        # Dolphin opens .rvz (lossless compressed image) directly, so use it when there is no .iso
+        if self.gamefile == "mkw.iso" and not (self.games_folder / "mkw.iso").exists() \
+                and (self.games_folder / "mkw.rvz").exists():
+            self.gamefile = "mkw.rvz"
+
         self._check_iso_validity()
         self.instance_info_folder = self.project_folder / Path('instance_info')
         self.instance_info_folder.mkdir(exist_ok=True)
@@ -155,6 +161,14 @@ class DolphinEnv:
 
         if(not os.path.exists(game_path)):
             raise FileNotFoundError(f"File {game_path} doesn't exist.")
+        elif(game_path.suffix.lower() == ".rvz"):
+            # the MD5 of a compressed image says nothing; check the game ID in the RVZ disc header instead
+            with open(game_path, 'rb') as f:
+                header = f.read(0x60)
+            if header[:4] != b"RVZ\x01" or header[0x58:0x5E] != b"RMCP01":
+                print("Warning: RVZ is not Mario Kart Wii PAL (RMCP01), might encounter some issues. Please refer to README.md.")
+            else:
+                print("The ROM provided is valid (RVZ, RMCP01).")
         elif(calculate_md5(game_path) not in valid_numbers):
             print("Warning: Unsupported ROM, might encounter some issues. Please refer to README.md.")
         else:
