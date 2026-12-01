@@ -35,12 +35,22 @@ El modelo parte de cero y "tonto". Meta de la fase: que avance por la pista, sin
 | Fuera de pista | **Penalización pequeña por frame** mientras las ruedas pisan hierba, tierra u otro terreno lento (offroad). Solo con la carrera en marcha. |
 | Caída al vacío | **Penalización por flanco** al caerse de la pista (una vez por caída, al empezar). Mientras reaparece, además, sigue sumando la penalización de "no avanzar". |
 | Mala salida | **Penalización única** si al empezar la carrera el agente no arranca: acelerar antes de tiempo hace que el kart se quede trompeando en la salida. |
+| Salida con turbo | **Recompensa única** si consigue el turbo de salida (acelerar en el momento justo de la cuenta atrás). |
 
 ### Salida
 Hoy solo 1 de los 8 savestates (s01) empieza antes de la salida, así que el agente casi no la practica.
 - **Grabar savestates en la cuenta atrás** (intro o cuenta atrás), en carreras distintas para que cambie la semilla. En la fase 1, que sean ~20–25 % de los arranques.
 - **Detección de mala salida:** cuando la carrera empieza (`stage` pasa a 2), si a los **90 frames (1,5 s)** el agente no ha avanzado un mínimo de `RaceCompletion`, se aplica la penalización una sola vez. Una salida normal ya ha avanzado en ese tiempo; una salida quemada, no.
 - La penalización por "no avanzar" también empieza a contar desde `stage == 2`, así que una mala salida ya cuesta algo sin el término explícito. El término explícito la hace más visible.
+- **Detección de salida con turbo:** con el mismo control a los 90 frames. Si el avance supera un umbral alto (el de una salida con turbo), se da la recompensa una sola vez. Quedan tres franjas: quemada (por debajo del umbral bajo, `-0.5`), normal (entre los dos, `0`) y con turbo (por encima del alto, `+0.5`). Si se localiza en memoria el temporizador de turbo del kart, es mejor detectarlo con él que con el avance.
+
+#### Requisito: que el agente controle el acelerador en la cuenta atrás
+Hoy `A` (acelerar) está **siempre pulsado**, también durante la cuenta atrás (`apply_action` en `DolphinScript.py`). Con eso el agente no puede elegir cuándo acelerar, que es justo lo que decide la salida: **no puede aprender el turbo ni evitar la salida quemada**. **Pendiente de comprobar:** en Dolphin, qué pasa hoy con `A` pulsado toda la cuenta atrás (probablemente sale quemada siempre).
+
+Solución, sin añadir acciones a la red:
+- **Solo mientras `stage < 2`** (intro y cuenta atrás), el bit de `L` de la acción se usa como `A`: `L` pulsado = acelerar, `L` suelto = no acelerar. Durante la cuenta atrás usar objeto no sirve de nada, así que no se pierde nada.
+- Desde `stage == 2`, todo vuelve a ser como ahora: `A` siempre pulsado y `L` = usar objeto.
+- El agente sabe en qué momento de la cuenta atrás está por los números grandes de la pantalla (3, 2, 1), que se deberían ver en la imagen de 140×75 con 4 frames apilados. **Pendiente de comprobar** mirando las observaciones guardadas.
 
 ### Descartado en esta fase
 - Reward por velocidad bruta.
@@ -54,6 +64,7 @@ Hoy solo 1 de los 8 savestates (s01) empieza antes de la salida, así que el age
 - Fuera de pista: `-0.001` por frame, **sin sumarse** a la de "no avanzar": si en ese frame ya se cobra la de no avanzar, no se cobra la de fuera de pista. Así un atasco en la hierba sigue sumando `-0.7` como máximo. Como referencia, conducir bien da unos `+0.005` por frame de progreso (10 por vuelta de ~2000 frames), así que ir por la hierba quita ~20 % de lo que se gana avanzando, aparte de lo que se pierde por ir más lento.
 - Caída al vacío: `-0.5` por caída.
 - Mala salida: `-0.5`, una vez por carrera.
+- Salida con turbo: `+0.5`, una vez por carrera. Simétrico con la mala salida y pequeño frente al progreso de una vuelta (+10), para que no compense arriesgar la salida a costa de lo demás.
 
 ### Puntos a comprobar al implementar
 - `wall_collide` es un bitfield (`m_types`): verificar qué bit corresponde realmente al muro antes de usarlo.
@@ -62,7 +73,7 @@ Hoy solo 1 de los 8 savestates (s01) empieza antes de la salida, así que el age
 - Vigilar que la suma de penalizaciones durante un atasco no supere el `-1` del timeout (con `-0.001` por frame suma `-0.7`; si se cambia el valor o el timeout, recalcularlo).
 - Fuera de pista: localizar en memoria el tipo de suelo que pisan las ruedas (en los datos de colisión del kart). En Mario Kart Wii el terreno lento son los tipos de colisión de offroad débil, normal y fuerte. Comprobarlo en Dolphin conduciendo a mano por hierba y por asfalto.
 - Caída al vacío: usar el flanco de `bitfield0 & 0x10` ("fuera de pista antes de reaparecer", ver REVISION_ESTRATEGIA.md). Comprobar en Dolphin que se activa al caer y no en otros casos.
-- Mala salida: comprobar cuánto avanza `RaceCompletion` en 90 frames con una salida normal y con una quemada, y fijar el umbral entre los dos.
+- Mala salida y salida con turbo: comprobar cuánto avanza `RaceCompletion` en 90 frames con una salida quemada, una normal y una con turbo, y fijar los dos umbrales entre ellas.
 
 ### Criterio de paso a la fase 2
 Medido en evaluación (`--eval_envs 10`, sin exploración), desde savestates con salidas distintas:
@@ -209,7 +220,8 @@ Nada de esto está implementado todavía; la estrategia está definida solo en e
 - Choque con muro: leer `wall_collide`, comprobar qué bit es el muro y cobrar por flanco (guardar el estado previo).
 - Fuera de pista: leer el tipo de suelo bajo las ruedas y cobrar por frame, sin sumarlo a la de no avanzar. En fase 4, no cobrarla con turbo de seta o estrella.
 - Caída al vacío: flanco de `bitfield0 & 0x10`.
-- Mala salida: guardar `RaceCompletion` al pasar `stage` a 2 y comparar a los 90 frames.
+- Mala salida y salida con turbo: guardar `RaceCompletion` al pasar `stage` a 2 y comparar a los 90 frames con los dos umbrales.
+- Acelerador en la cuenta atrás: en `apply_action`, mientras `stage < 2`, poner `A` = bit de `L` y no pulsar `L`.
 - Bonus por vuelta (+2): detectar el cambio de `currentLap`.
 - Meta: cambiar `=` por `+=` y añadir el bonus por quedar 1º (+4).
 - Adelantamientos: guardar `race_position` previo y comparar (+0.3 al ganar puesto, -0.5 al perderlo).
