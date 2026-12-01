@@ -909,6 +909,9 @@ class Agent:
 
         self.env_steps = 0
         self.grad_steps = 0
+        self.loss_sum = 0.
+        self.q_sum = 0.
+        self.learn_n = 0
 
         self.replay_ratio_cnt = 0
         self.eval_mode = False
@@ -965,6 +968,14 @@ class Agent:
 
     def replace_target_network(self):
         self.tgt_net.load_state_dict(self.net.state_dict())
+
+    def pop_learn_stats(self):
+        """Mean loss and mean Q of the gradient steps since the last call, or (None, None) if there were none."""
+        if self.learn_n == 0:
+            return None, None
+        stats = (self.loss_sum / self.learn_n, self.q_sum / self.learn_n)
+        self.loss_sum, self.q_sum, self.learn_n = 0., 0., 0
+        return stats
 
     def save_model(self):
         self.net.save_checkpoint(self.agent_name + "_" + str(int((self.env_steps // 250000))) + "M")
@@ -1079,6 +1090,11 @@ class Agent:
         loss = loss * weights.to(self.net.device)
 
         loss = loss.mean()
+
+        # running sums for the live log (read and reset by pop_learn_stats)
+        self.loss_sum += loss.item()
+        self.q_sum += Q_expected.mean().item()
+        self.learn_n += 1
 
         # update PER prios
         self.memory.update_priorities(idxs, loss_v.cpu().detach().numpy())
@@ -1282,6 +1298,25 @@ def main():
         from torchsummary import summary
         summary(agent.net, (framestack, 75, 140))
 
+    # live log: TensorBoard (tensorboard --logdir .) and CSV files in the run folder
+    tb = None
+    progress_csv = episodes_csv = None
+    if not testing:
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+            tb = SummaryWriter(log_dir="tensorboard", flush_secs=10)
+            params_md = "| parámetro | valor |\n|---|---|\n" + "\n".join(
+                f"| {k} | {v} |" for k, v in sorted(vars(args).items()))
+            tb.add_text("parametros", params_md, 0)
+        except ImportError:
+            print("TensorBoard is not installed (pip install tensorboard): live graphs disabled, CSV logs still on.")
+        progress_csv = open("progreso.csv", "a", encoding="utf-8", buffering=1)
+        if progress_csv.tell() == 0:
+            progress_csv.write("pasos,puntuacion_media,pasos_por_segundo,episodios,epsilon,perdida,q_media\n")
+        episodes_csv = open("partidas.csv", "a", encoding="utf-8", buffering=1)
+        if episodes_csv.tell() == 0:
+            episodes_csv.write("pasos,partida,puntuacion\n")
+
     while steps < n_steps:
         steps += num_envs
         try:
@@ -1301,6 +1336,10 @@ def main():
                 episodes += 1
                 scores.append([scores_count[i], steps])
                 scores_temp.append(scores_count[i])
+                if tb is not None:
+                    tb.add_scalar("partida/puntuacion", scores_count[i], steps)
+                if episodes_csv is not None:
+                    episodes_csv.write(f"{steps},{episodes},{scores_count[i]:.4f}\n")
                 scores_count[i] = 0
 
         # no clipping, be careful with using large rewards!
@@ -1323,11 +1362,26 @@ def main():
         if steps % 600 == 0 and len(scores) > 0:
             avg_score = np.mean(scores_temp[-50:])
             if episodes % 1 == 0:
+                fps = (steps - last_steps) / (time.time() - last_time)
                 print('{} avg score {:.2f} total_timesteps {:.0f} fps {:.2f} games {}'
-                      .format(agent_name, avg_score, steps,
-                              (steps - last_steps) / (time.time() - last_time), episodes), flush=True)
+                      .format(agent_name, avg_score, steps, fps, episodes), flush=True)
                 last_steps = steps
                 last_time = time.time()
+
+                eps = agent.epsilon.eps
+                mean_loss, mean_q = agent.pop_learn_stats()
+                if tb is not None:
+                    tb.add_scalar("resumen/puntuacion_media_50", avg_score, steps)
+                    tb.add_scalar("resumen/pasos_por_segundo", fps, steps)
+                    tb.add_scalar("resumen/partidas", episodes, steps)
+                    tb.add_scalar("exploracion/epsilon", eps, steps)
+                    if mean_loss is not None:
+                        tb.add_scalar("aprendizaje/perdida", mean_loss, steps)
+                        tb.add_scalar("aprendizaje/q_media", mean_q, steps)
+                if progress_csv is not None:
+                    progress_csv.write(f"{steps},{avg_score:.4f},{fps:.2f},{episodes},{eps:.4f},"
+                                       f"{'' if mean_loss is None else f'{mean_loss:.5f}'},"
+                                       f"{'' if mean_q is None else f'{mean_q:.4f}'}\n")
 
         # Evaluation
         if steps >= next_eval or steps >= n_steps:
