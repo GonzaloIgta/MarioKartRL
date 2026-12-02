@@ -144,17 +144,22 @@ def main():
             if done[0] or trun[0]:
                 ep = info["ep_info"][0] or {}
                 rc = ep.get("race_completion_max")
+                rc0 = ep.get("race_completion_inicio")
                 row = {
                     "savestate": ep.get("savestate", "?"),
                     "fin": ep.get("fin", "?"),
                     "puntuacion": round(score, 2),
+                    # hasta dónde llega en la carrera (0 = salida, 3 = meta)
                     "vueltas": None if rc is None else round(min(3., max(0., rc - 1.)), 2),
+                    # cuánto avanza desde donde empieza el savestate
+                    "avance": None if rc is None or rc0 is None else round(max(0., rc - rc0), 2),
                     "posicion": ep.get("posicion"),
                     "segundos_juego": None if ep.get("frames") is None else round(ep["frames"] / 60, 1),
                 }
                 results.append(row)
                 print(f"  {len(results):>2}/{target}  {row['savestate']:<12} {row['fin']:<16} "
-                      f"puntuación {row['puntuacion']:>6}  vueltas {row['vueltas']}  posición {row['posicion']}",
+                      f"puntuación {row['puntuacion']:>6}  llega a vuelta {row['vueltas']}  "
+                      f"avanza {row['avance']}  posición {row['posicion']}",
                       flush=True)
                 score = 0.
         print(f"\nTerminado en {time.time() - t0:.0f} s.")
@@ -183,18 +188,26 @@ def main():
         "posicion_media_meta": round(sum(r["posicion"] for r in meta) / len(meta), 2) if meta else "",
         "pct_atasco": round(100 * sum(1 for r in results if r["fin"] == "atasco") / n, 1),
         "vueltas_media": round(sum(r["vueltas"] or 0 for r in results) / n, 2),
+        "avance_medio": round(sum(r["avance"] or 0 for r in results) / n, 2),
     }
     print("\nResumen")
-    for k in ("puntuacion_media", "vueltas_media", "pct_meta", "pct_victorias", "posicion_media_meta", "pct_atasco"):
+    for k in ("puntuacion_media", "vueltas_media", "avance_medio", "pct_meta", "pct_victorias",
+              "posicion_media_meta", "pct_atasco"):
         print(f"  {k:<20} {summary[k]}")
 
     def append_csv(path, rows):
-        new = not path.exists() or path.stat().st_size == 0
-        with open(path, "a", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-            if new:
-                w.writeheader()
-            w.writerows(rows)
+        # rewrites the file so that columns added in newer versions of this script still line up
+        old = []
+        if path.exists() and path.stat().st_size > 0:
+            with open(path, newline="", encoding="utf-8") as f:
+                old = list(csv.DictReader(f))
+        fields = []
+        for r in old + rows:
+            fields += [k for k in r.keys() if k not in fields]
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=fields)
+            w.writeheader()
+            w.writerows(old + rows)
 
     append_csv(run_dir / "evaluaciones.csv", [summary])
     append_csv(run_dir / "evaluacion_partidas.csv",
@@ -205,7 +218,7 @@ def main():
         try:
             from torch.utils.tensorboard import SummaryWriter
             tb = SummaryWriter(log_dir=str(run_dir / "tensorboard" / "evaluacion"))
-            for k in ("puntuacion_media", "vueltas_media", "pct_meta", "pct_victorias", "pct_atasco"):
+            for k in ("puntuacion_media", "vueltas_media", "avance_medio", "pct_meta", "pct_victorias", "pct_atasco"):
                 tb.add_scalar(f"evaluacion/{k}", summary[k], steps)
             tb.close()
         except ImportError:

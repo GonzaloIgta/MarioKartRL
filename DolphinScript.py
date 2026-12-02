@@ -342,6 +342,7 @@ class DolphinInstance:
         self.savestate_name = ""
         self.end_reason = ""
         self.max_race_com = 0.
+        self.start_race_com = 0.
 
         self.define_action_space()
         self.reset()
@@ -395,6 +396,7 @@ class DolphinInstance:
                 "savestate": self.savestate_name,
                 "fin": self.end_reason,
                 "race_completion_max": round(float(self.max_race_com), 4),
+                "race_completion_inicio": round(float(self.start_race_com), 4),
                 "posicion": int(self.mem_race_pos),
                 "frames": int(self.ep_length),
             }
@@ -483,6 +485,7 @@ class DolphinInstance:
 
         self.get_mem_values()
         self.max_race_com = self.mem_race_com
+        self.start_race_com = self.mem_race_com
         self.end_reason = ""
 
         # move our current checkpoint to where we are based on spawn location
