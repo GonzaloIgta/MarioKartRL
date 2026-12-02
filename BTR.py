@@ -1315,7 +1315,7 @@ def main():
             progress_csv.write("pasos,puntuacion_media,pasos_por_segundo,episodios,epsilon,perdida,q_media\n")
         episodes_csv = open("partidas.csv", "a", encoding="utf-8", buffering=1)
         if episodes_csv.tell() == 0:
-            episodes_csv.write("pasos,partida,puntuacion\n")
+            episodes_csv.write("pasos,partida,puntuacion,savestate,fin,race_completion_max,posicion\n")
 
     while steps < n_steps:
         steps += num_envs
@@ -1339,7 +1339,10 @@ def main():
                 if tb is not None:
                     tb.add_scalar("partida/puntuacion", scores_count[i], steps)
                 if episodes_csv is not None:
-                    episodes_csv.write(f"{steps},{episodes},{scores_count[i]:.4f}\n")
+                    ep = info["ep_info"][i] or {}
+                    episodes_csv.write(f"{steps},{episodes},{scores_count[i]:.4f},{ep.get('savestate', '')},"
+                                       f"{ep.get('fin', '')},{ep.get('race_completion_max', '')},"
+                                       f"{ep.get('posicion', '')}\n")
                 scores_count[i] = 0
 
         # no clipping, be careful with using large rewards!

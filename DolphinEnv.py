@@ -14,17 +14,18 @@ import signal
 import hashlib
 import platform
 
-# remove any existing shared memory
-try:
-    existing_shm = shared_memory.SharedMemory(name="states_shm")
-    print("Found existing shared memory, cleaning up...")
-    existing_shm.close()
-    existing_shm.unlink()
-except FileNotFoundError:
-    # no existing shared memory, good
-    pass
-except Exception as e:
-    print(f"Error cleaning old shared memory: {e}")
+def remove_shared_memory(name):
+    """Remove leftover shared memory with this name (from a run that crashed)."""
+    try:
+        existing_shm = shared_memory.SharedMemory(name=name)
+        print("Found existing shared memory, cleaning up...")
+        existing_shm.close()
+        existing_shm.unlink()
+    except FileNotFoundError:
+        # no existing shared memory, good
+        pass
+    except Exception as e:
+        print(f"Error cleaning old shared memory: {e}")
 
 FILE_PATH = Path.cwd() / "shared_value.txt"
 SITE_FILE_PATH = Path.cwd() / "shared_site.txt"
@@ -71,7 +72,12 @@ def set_shared_site():
 
 class DolphinEnv:
     def __init__(self, num_envs, gamename="LC", gamefile="mkw.iso", project_folder=None,
-                 games_folder=None):
+                 games_folder=None, port_base=26330, shm_name="states_shm", savestate_order="random"):
+        """
+        port_base and shm_name let a second DolphinEnv (e.g. an evaluation, from its own project_folder)
+        run next to a training without clashing. savestate_order: "random" (training) or "cycle"
+        (each Dolphin goes through the savestates in name order, for evaluations).
+        """
 
         script_directory = Path(os.path.dirname(os.path.abspath(__file__)))
 
@@ -114,14 +120,20 @@ class DolphinEnv:
         # write the number of envs for the slaves to read
         (self.instance_info_folder / 'num_envs.txt').write_text(str(self.num_envs))
 
+        # connection settings and savestate order for the slaves (DolphinScript.py reads them)
+        self.port_base = port_base
+        self.shm_name = shm_name
+        (self.instance_info_folder / 'ipc.txt').write_text(f"{port_base}\n{shm_name}\n{savestate_order}\n")
+
         self.ids = list(range(self.num_envs))
         self.script_pids = [-1] * self.num_envs
 
         set_shared_site()
 
+        remove_shared_memory(shm_name)
         self.shm = shared_memory.SharedMemory(create=True,
                                               size=self.num_envs * self.framestack * self.window_x * self.window_y,
-                                              name="states_shm")
+                                              name=shm_name)
         self.states = np.ndarray(
             (self.num_envs, self.framestack, self.window_y, self.window_x),
             dtype=np.uint8,
@@ -143,7 +155,7 @@ class DolphinEnv:
         # bind one raw listener per port
         self.raw_listeners = []
         for i in range(self.num_envs):
-            raw = Listener(('localhost', 26330 + i), authkey=b'secret password')
+            raw = Listener(('localhost', self.port_base + i), authkey=b'secret password')
             self.raw_listeners.append(raw)
 
         # reset pid counter and launch all envs
@@ -182,7 +194,7 @@ class DolphinEnv:
 
     def _accept_and_store(self, i):
         """Run (in a daemon thread) to accept the next Dolphin on slot i."""
-        print(f"[Master] listening on port {26330+i} for Dolphin {i} …")
+        print(f"[Master] listening on port {self.port_base+i} for Dolphin {i} …")
         conn = self.raw_listeners[i].accept()
         self.listeners[i] = conn
         print(f"[Master] Dolphin {i} connected!")
@@ -278,7 +290,9 @@ class DolphinEnv:
         dones = []
         truns = []
         infos = {"final_observation":[], "Ignore": np.array([False for i in range(self.num_envs)]),
-                 "First": np.array([False for i in range(self.num_envs)])}
+                 "First": np.array([False for i in range(self.num_envs)]),
+                 # per env: dict describing the episode that just ended (from DolphinScript.py), else None
+                 "ep_info": [None] * self.num_envs}
 
         for i in range(self.num_envs):
 
@@ -307,6 +321,8 @@ class DolphinEnv:
 
                 if done or trun:
                     self.is_resetting[i] = 8
+                    if info:
+                        infos["ep_info"][i] = info
 
                 infos["final_observation"].append(None)
                 if self.firsts[i]:
@@ -320,6 +336,7 @@ class DolphinEnv:
                 dones.append(False)
                 truns.append(True)
                 infos["final_observation"].append(np.copy(self.states[i]))
+                infos["ep_info"][i] = {"fin": "reinicio"}
 
                 self.restart_instance(i)
 

@@ -1,0 +1,209 @@
+"""
+Evalúa un modelo guardado SIN exploración (ni acciones al azar ni ruido de la red), desde cada savestate.
+
+Puede correr a la vez que un entreno: usa su propia carpeta (evaluacion/), su propio Dolphin, otro puerto
+y otra memoria compartida. Como Dolphin es determinista y la política no tiene azar, una partida por
+savestate ya da el resultado exacto de ese modelo.
+
+Uso:
+    python evaluar.py                      # último modelo del entreno más reciente
+    python evaluar.py --modelo RUTA.model  # un modelo concreto
+
+Guarda en la carpeta del entreno:
+    evaluaciones.csv           una fila por evaluación (resumen)
+    evaluacion_partidas.csv    una fila por partida evaluada
+    tensorboard/evaluacion/    las mismas cifras, para verlas en TensorBoard
+"""
+import argparse
+import csv
+import datetime
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+INSTANCE = ROOT / "evaluacion"
+STEPS_PER_SAVE = 250000  # BTR.py guarda el modelo cada 250k pasos y lo nombra _<n>M (n = pasos // 250k)
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Evalúa un modelo sin exploración.")
+    p.add_argument("--modelo", type=str, default=None,
+                   help="Ruta del .model. Por defecto, el último del entreno más reciente.")
+    p.add_argument("--repeticiones", type=int, default=1,
+                   help="Partidas por savestate. Con 1 basta: sin azar, repetir da lo mismo.")
+    p.add_argument("--puerto", type=int, default=26400, help="Puerto base, distinto del del entreno (26330).")
+    # arquitectura: tiene que coincidir con la del entreno (estos son los valores de serie de BTR.py)
+    p.add_argument("--model_size", type=float, default=2)
+    p.add_argument("--linear_size", type=int, default=512)
+    p.add_argument("--taus", type=int, default=8)
+    p.add_argument("--ncos", type=int, default=64)
+    p.add_argument("--maxpool_size", type=int, default=6)
+    p.add_argument("--spectral", type=int, default=1)
+    p.add_argument("--layer_norm", type=int, default=0)
+    return p.parse_args()
+
+
+def latest_model():
+    runs = [d for d in ROOT.glob("BTR_*") if d.is_dir() and any(d.glob("*.model"))]
+    if not runs:
+        sys.exit("No hay ningún modelo guardado todavía (se guarda cada 250.000 pasos).")
+    run = max(runs, key=lambda d: max(m.stat().st_mtime for m in d.glob("*.model")))
+    return max(run.glob("*.model"), key=lambda m: m.stat().st_mtime)
+
+
+def model_steps(model_path):
+    m = re.search(r"_(\d+)M\.model$", model_path.name)
+    return int(m.group(1)) * STEPS_PER_SAVE if m else None
+
+
+def link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def prepare_instance():
+    """Carpeta propia para la evaluación: script, savestates y una copia de Dolphin."""
+    INSTANCE.mkdir(exist_ok=True)
+    shutil.copy2(ROOT / "DolphinScript.py", INSTANCE / "DolphinScript.py")
+    if not (INSTANCE / "MarioKartSaveStates").exists():
+        shutil.copytree(ROOT / "MarioKartSaveStates", INSTANCE / "MarioKartSaveStates", copy_function=link_or_copy)
+    if not (INSTANCE / "dolphin0").exists():
+        print("Copiando Dolphin para la evaluación (solo la primera vez)...")
+        shutil.copytree(ROOT / "dolphin0", INSTANCE / "dolphin0",
+                        ignore=shutil.ignore_patterns("Cache", "Logs", "Dump", "ScreenShots", "StateSaves", "logg.txt"))
+    return sorted(f.name for f in (INSTANCE / "MarioKartSaveStates").rglob("*") if f.is_file() and ".s" in f.name)
+
+
+def kill_eval_dolphins():
+    """Cierra solo los Dolphin de la carpeta de evaluación, nunca los del entreno."""
+    import psutil
+    for proc in psutil.process_iter(["name", "exe"]):
+        try:
+            exe = proc.info["exe"] or ""
+            if proc.info["name"] == "Dolphin.exe" and Path(exe).resolve().is_relative_to(INSTANCE):
+                proc.kill()
+        except (psutil.Error, OSError, ValueError):
+            pass
+
+
+def main():
+    args = parse_args()
+    model_path = Path(args.modelo).resolve() if args.modelo else latest_model()
+    run_dir = model_path.parent
+    steps = model_steps(model_path)
+    savestates = prepare_instance()
+    target = len(savestates) * args.repeticiones
+    print(f"Modelo: {model_path.name}" + (f" (paso {steps:,})".replace(",", ".") if steps else ""))
+    print(f"Partidas: {target} ({len(savestates)} savestates × {args.repeticiones})\n")
+
+    # DolphinEnv escribe sus ficheros de control en el directorio actual al importarse
+    os.chdir(INSTANCE)
+    import torch
+    from DolphinEnv import DolphinEnv
+    from BTR import Agent
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    env = None
+    results = []
+    try:
+        env = DolphinEnv(1, project_folder=INSTANCE, games_folder=ROOT / "game",
+                         port_base=args.puerto, shm_name="eval_shm", savestate_order="cycle")
+        agent = Agent(n_actions=env.action_space[0].n, input_dims=[4, 75, 140], device=device, num_envs=1,
+                      agent_name="evaluacion", total_frames=1, testing=True, batch_size=32,
+                      maxpool_size=args.maxpool_size, spectral=args.spectral, taus=args.taus,
+                      model_size=args.model_size, linear_size=args.linear_size, ncos=args.ncos,
+                      layer_norm=args.layer_norm, imagex=140, imagey=75, max_mem_size=4096)
+        agent.load_models(str(model_path))
+        # sin exploración: epsilon 0 (testing=True) y sin el ruido de las capas ruidosas
+        agent.eval_mode = True
+        agent.disable_noise(agent.net)
+
+        obs, _ = env.reset()
+        score = 0.
+        t0 = time.time()
+        while len(results) < target:
+            action = agent.choose_action(obs)
+            env.step_async(action)
+            obs, reward, done, trun, info = env.step_wait()
+            if info["Ignore"][0]:
+                continue
+            score += float(reward[0])
+            if done[0] or trun[0]:
+                ep = info["ep_info"][0] or {}
+                rc = ep.get("race_completion_max")
+                row = {
+                    "savestate": ep.get("savestate", "?"),
+                    "fin": ep.get("fin", "?"),
+                    "puntuacion": round(score, 2),
+                    "vueltas": None if rc is None else round(min(3., max(0., rc - 1.)), 2),
+                    "posicion": ep.get("posicion"),
+                    "segundos_juego": None if ep.get("frames") is None else round(ep["frames"] / 60, 1),
+                }
+                results.append(row)
+                print(f"  {len(results):>2}/{target}  {row['savestate']:<12} {row['fin']:<16} "
+                      f"puntuación {row['puntuacion']:>6}  vueltas {row['vueltas']}  posición {row['posicion']}",
+                      flush=True)
+                score = 0.
+        print(f"\nTerminado en {time.time() - t0:.0f} s.")
+    finally:
+        kill_eval_dolphins()
+        if env is not None:
+            try:
+                env.shm.close()
+                env.shm.unlink()
+            except Exception:
+                pass
+
+    # ---- resumen ----
+    n = len(results)
+    if n == 0:
+        return
+    meta = [r for r in results if r["fin"] == "meta"]
+    summary = {
+        "fecha": datetime.datetime.now().isoformat(timespec="seconds"),
+        "modelo": model_path.name,
+        "pasos": steps if steps is not None else "",
+        "partidas": n,
+        "puntuacion_media": round(sum(r["puntuacion"] for r in results) / n, 2),
+        "pct_meta": round(100 * len(meta) / n, 1),
+        "pct_victorias": round(100 * sum(1 for r in meta if r["posicion"] == 1) / n, 1),
+        "posicion_media_meta": round(sum(r["posicion"] for r in meta) / len(meta), 2) if meta else "",
+        "pct_atasco": round(100 * sum(1 for r in results if r["fin"] == "atasco") / n, 1),
+        "vueltas_media": round(sum(r["vueltas"] or 0 for r in results) / n, 2),
+    }
+    print("\nResumen")
+    for k in ("puntuacion_media", "vueltas_media", "pct_meta", "pct_victorias", "posicion_media_meta", "pct_atasco"):
+        print(f"  {k:<20} {summary[k]}")
+
+    def append_csv(path, rows):
+        new = not path.exists() or path.stat().st_size == 0
+        with open(path, "a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            if new:
+                w.writeheader()
+            w.writerows(rows)
+
+    append_csv(run_dir / "evaluaciones.csv", [summary])
+    append_csv(run_dir / "evaluacion_partidas.csv",
+               [{"fecha": summary["fecha"], "modelo": model_path.name, "pasos": summary["pasos"], **r} for r in results])
+    print(f"\nGuardado en {run_dir / 'evaluaciones.csv'}")
+
+    if steps is not None:
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+            tb = SummaryWriter(log_dir=str(run_dir / "tensorboard" / "evaluacion"))
+            for k in ("puntuacion_media", "vueltas_media", "pct_meta", "pct_victorias", "pct_atasco"):
+                tb.add_scalar(f"evaluacion/{k}", summary[k], steps)
+            tb.close()
+        except ImportError:
+            pass
+
+
+if __name__ == "__main__":
+    main()

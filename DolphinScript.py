@@ -60,6 +60,16 @@ alive_num = increment_alive()
 
 num_envs = int((instance_info_folder / 'num_envs.txt').read_text().strip())
 
+# connection settings and savestate order written by DolphinEnv (defaults = the original training setup)
+PORT_BASE, SHM_NAME, SAVESTATE_ORDER = 26330, "states_shm", "random"
+ipc_path = instance_info_folder / 'ipc.txt'
+if ipc_path.exists():
+    ipc_lines = ipc_path.read_text().split()
+    PORT_BASE = int(ipc_lines[0])
+    SHM_NAME = ipc_lines[1]
+    if len(ipc_lines) > 2:
+        SAVESTATE_ORDER = ipc_lines[2]
+
 log_path = instance_info_folder / f'slave_{id}.log'
 def log_exc(exc: BaseException):
     with open(log_path, 'a') as f:
@@ -289,7 +299,7 @@ class Memory:
 class DolphinInstance:
     def __init__(self, id):
 
-        address = ('localhost', 26330 + id)
+        address = ('localhost', PORT_BASE + id)
         print(f"Connecting to master at {address}...")
         self.conn = Client(address, authkey=b'secret password')
         print("Connected to master!")
@@ -315,10 +325,10 @@ class DolphinInstance:
         try:
             # setup shared memory
             if(sys.version_info[1] < 13):
-                self.shm = shared_memory.SharedMemory(name="states_shm")
+                self.shm = shared_memory.SharedMemory(name=SHM_NAME)
             else:
                 # Make sure that the shared memory doesn't get deleted on upon exiting script by setting track=False
-                self.shm = shared_memory.SharedMemory(name="states_shm", track=False)
+                self.shm = shared_memory.SharedMemory(name=SHM_NAME, track=False)
             self.states = np.ndarray(
                 (self.num_envs, self.framestack, self.window_y, self.window_x),
                 dtype=np.uint8,
@@ -327,6 +337,11 @@ class DolphinInstance:
         except Exception as e:
             print(e)
             print("Error when creating shared memory")
+
+        self.episode_counter = 0
+        self.savestate_name = ""
+        self.end_reason = ""
+        self.max_race_com = 0.
 
         self.define_action_space()
         self.reset()
@@ -373,8 +388,17 @@ class DolphinInstance:
             # Add new frame at the end (index -1)
             self.states[self.env_id, -1] = new_img
 
-        # send the rest over the socket
-        self.conn.send((reward, terminal, trun, {}))
+        # send the rest over the socket; at the end of an episode, also a summary of it
+        info = {}
+        if terminal or trun:
+            info = {
+                "savestate": self.savestate_name,
+                "fin": self.end_reason,
+                "race_completion_max": round(float(self.max_race_com), 4),
+                "posicion": int(self.mem_race_pos),
+                "frames": int(self.ep_length),
+            }
+        self.conn.send((reward, terminal, trun, info))
 
 
     def process_indiv_frame(self, img):
@@ -444,13 +468,22 @@ class DolphinInstance:
         # just make sure we don't list index out of range
         self.checkpoints.append(9999.)
 
-        # pick a random state to reset to
+        # pick the state to reset to: random for training, in name order for evaluations
         save_states = [file for file in Path(save_states_path).rglob('*') if file.is_file() and ".s" in file.name]
-        savestate.load_from_file(str(random.choice(save_states)))
+        if SAVESTATE_ORDER == "cycle":
+            save_states.sort(key=lambda f: f.name)
+            chosen = save_states[self.episode_counter % len(save_states)]
+        else:
+            chosen = random.choice(save_states)
+        self.episode_counter += 1
+        self.savestate_name = chosen.name
+        savestate.load_from_file(str(chosen))
 
         self.memory_tracker = Memory()
 
         self.get_mem_values()
+        self.max_race_com = self.mem_race_com
+        self.end_reason = ""
 
         # move our current checkpoint to where we are based on spawn location
         while self.mem_race_com > self.checkpoints[self.current_checkpoint]:
@@ -498,6 +531,7 @@ class DolphinInstance:
         self.get_mem_values()
 
         self.ep_length += 1
+        self.max_race_com = max(self.max_race_com, self.mem_race_com)
 
         # checkpoint bonus
         if self.mem_race_com > self.checkpoints[self.current_checkpoint]:
@@ -510,14 +544,17 @@ class DolphinInstance:
             # reward based on position
             reward = (13 - self.mem_race_pos) / 2
             terminal = True
+            self.end_reason = "meta"
         # race has ended, reset
         elif self.mem_race_stage == 4:
             reward = -1
             terminal = True
+            self.end_reason = "carrera_cerrada"
         # reset condition.
         elif self.frames_since_chkpt > 700:
             reward = -1.
             terminal = True
+            self.end_reason = "atasco"
 
         self.frames_since_chkpt += 1
 
