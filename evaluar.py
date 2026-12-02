@@ -42,6 +42,11 @@ def parse_args():
                         "(por ejemplo, para probar el código de otra rama).")
     p.add_argument("--max_partidas", type=int, default=None,
                    help="Parar tras este número de partidas (para pruebas rápidas).")
+    p.add_argument("--sonda", choices=["drift", "start"], default=None,
+                   help="Solo para buscar direcciones de memoria: mandos fijos en vez del agente y registro de "
+                        "memoria en evaluacion/instance_info/probe.csv.")
+    p.add_argument("--prueba", action="store_true",
+                   help="No guardar nada (para probar código sin mezclarlo con las evaluaciones del entreno).")
     p.add_argument("--fase", type=int, default=0,
                    help="Recompensa con la que se puntúa: 0 = la original del repo, 1-4 = fases de ESTRATEGIA.md.")
     # arquitectura: tiene que coincidir con la del entreno (estos son los valores de serie de BTR.py)
@@ -132,6 +137,12 @@ def main():
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     env = None
     results = []
+    probe_flag = INSTANCE / "instance_info" / "probe.txt"
+    probe_flag.parent.mkdir(exist_ok=True)
+    if args.sonda:
+        probe_flag.write_text(args.sonda)
+    elif probe_flag.exists():
+        probe_flag.unlink()
     try:
         env = DolphinEnv(1, project_folder=INSTANCE, games_folder=RES / "game",
                          port_base=args.puerto, shm_name="eval_shm", savestate_order="cycle", fase=args.fase)
@@ -176,6 +187,9 @@ def main():
                     "frames_hierba": ep.get("frames_hierba"),
                     "frames_por_vuelta_ref": ep.get("frames_por_vuelta_ref"),
                     "avance_salida": ep.get("avance_salida"),
+                    "saltos_inutiles": ep.get("saltos_inutiles"),
+                    "derrapes": ep.get("derrapes"),
+                    "miniturbos": ep.get("miniturbos"),
                     "terminos": ep.get("terminos") or "",
                 }
                 results.append(row)
@@ -183,13 +197,17 @@ def main():
                       f"puntuación {row['puntuacion']:>6}  llega a vuelta {row['vueltas']}  "
                       f"avanza {row['avance']}  posición {row['posicion']}  muro {row['choques_muro']}  "
                       f"hierba mala {row['salidas_hierba_malas']}/{row['salidas_hierba']} "
-                      f"({row['frames_hierba']} frames, ref {row['frames_por_vuelta_ref']} frames/vuelta)",
+                      f"({row['frames_hierba']} frames, ref {row['frames_por_vuelta_ref']} frames/vuelta)  "
+                      f"saltos inútiles {row['saltos_inutiles']}  derrapes {row['derrapes']}  "
+                      f"miniturbos {row['miniturbos']}",
                       flush=True)
                 if row["terminos"]:
                     print(f"        recompensa por término: {row['terminos']}", flush=True)
                 score = 0.
         print(f"\nTerminado en {time.time() - t0:.0f} s.")
     finally:
+        if probe_flag.exists():
+            probe_flag.unlink()
         kill_eval_dolphins()
         if env is not None:
             try:
@@ -200,7 +218,8 @@ def main():
 
     # ---- resumen ----
     n = len(results)
-    if n == 0:
+    if n == 0 or args.sonda or args.prueba:
+        # a probe drives with fixed inputs: its results say nothing about the model
         return
     meta = [r for r in results if r["fin"] == "meta"]
     summary = {

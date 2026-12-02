@@ -77,6 +77,7 @@ if ipc_path.exists():
 F1_PROGRESS_K = 10.          # reward per unit of RaceCompletion beyond the best so far (0.1 lap = +1)
 F1_NO_ADVANCE = -0.001       # per frame racing without RaceCompletion going up
 F1_TIMEOUT_FRAMES = 700      # frames racing without beating the best RaceCompletion -> -1 and end
+F1_TIMEOUT_MIN_GAIN = 0.002  # only a gain this big resets the timeout (pushing a wall creeps forward a little)
 F1_WALL = -0.1               # per wall hit (edge of touching a wall)
 F1_FALL = -0.5               # per fall off the track (edge)
 F1_OFFROAD_PER_FRAME_LOST = -0.01  # per frame lost in an offroad excursion that was no shortcut
@@ -85,12 +86,35 @@ F1_V_REF = 1. / 2000.        # starting reference on-track progress (RaceComplet
 F1_V_REF_FRAMES = 6000.      # the reference becomes the agent's own on-track pace, averaged over ~this many frames
 WALL_DEBOUNCE = 15           # frames without touching a wall before a new contact counts as a new hit
 OFFROAD_DEBOUNCE = 5         # on-road frames in a row needed to end an offroad excursion (ignores flicker)
-START_CHECK_FRAMES = 90      # frames after the race starts at which the start is measured
+START_CHECK_FRAMES = 90      # frames after the race starts (GO) at which the start is measured
+# measured with the start probe (RaceCompletion gained in the first 90 frames after GO): holding A at any tested
+# moment of the countdown burns out (0.0000), pressing A right at GO gives 0.0099, every frame later is worse
+F1_BAD_START_MAX = 0.001     # gained less than this: bad start (burnt out or very late)
+F1_BOOST_START_MIN = 0.0125  # gained more than this: start boost. Provisional: no real start boost was seen yet
+F1_BAD_START = -0.5
+F1_BOOST_START = 0.5
 # KartState bitfield0 bits (REVISION_ESTRATEGIA.md): 0x40 touching wall, 0x20 wall type 3, 0x10 falling out
 BF0_WALL = 0x40 | 0x20
 BF0_FALLING = 0x10
+BF0_HOP_START = 0x80         # set for one frame when a hop starts (verified with the drift probe)
+# KartMove (verified with the drift probe): +0xFC drift state (0 none, 1 drifting, 2 mini-turbo ready),
+# +0xFE mini-turbo charge (up to 270 on bikes), +0x102 mini-turbo boost timer (starts at 31 when released ready)
+F1_USELESS_HOP = -0.02       # hop that does not turn into a drift within HOP_WINDOW frames
+HOP_WINDOW = 30
+F1_MINITURBO = 0.1           # each mini-turbo that actually fires
+MT_CHARGE_MAX = 270
 # KartCollide surfaceFlags bit for offroad, as used by the original isTouchingOffroad
 SURFACE_OFFROAD = 1 << 6
+
+# ---- probe mode (only for finding memory addresses; never in training) ----
+# instance_info/probe.txt with "drift" or "start": the inputs follow a fixed pattern instead of the agent's,
+# and candidate memory values are written every frame to instance_info/probe.csv
+PROBE = ""
+probe_path = instance_info_folder / 'probe.txt'
+if probe_path.exists():
+    PROBE = probe_path.read_text().strip()
+# frame of stage 2 at which A is pressed in each "start" probe episode (None = A held from the beginning)
+PROBE_START_FRAMES = [None, 0, 20, 40, 60, 70, 80, 90, 95, 100, 105, 110, 115, 120, 130, 150]
 
 log_path = instance_info_folder / f'slave_{id}.log'
 def log_exc(exc: BaseException):
@@ -167,6 +191,8 @@ class Memory:
 
             # I added
             self.mt_boost_timer = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x102])
+            self.drift_state = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0xFC])
+            self.mt_charge = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0xFE])
             self.airtime = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x4, 0x1C])
             self.allmt = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x10C])
             self.mush_and_boost = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x110])
@@ -249,6 +275,8 @@ class Memory:
 
         # I added
         self.mt_boost_timer = 0
+        self.drift_state = 0
+        self.mt_charge = 0
         self.airtime = 0
         self.allmt = 0
         self.mush_and_boost = 0
@@ -265,6 +293,8 @@ class Memory:
 
         # my ones
         self.mt_boost_timer = memory.read_u16(self.addresses.mt_boost_timer)
+        self.drift_state = memory.read_u16(self.addresses.drift_state)
+        self.mt_charge = memory.read_u16(self.addresses.mt_charge)
         self.airtime = memory.read_u16(self.addresses.airtime)
 
         self.allmt = memory.read_u16(self.addresses.allmt)
@@ -402,7 +432,26 @@ class DolphinInstance:
     def recieve_action(self):
         self.applied_action = self.conn.recv()
 
+    def mark_drift(self, img):
+        """
+        Phases >= 1: the mini-turbo sparks are almost invisible at 140x75 in grey, so the drift is drawn into the
+        image: a 3x12 block in the top-left corner, black when not drifting, brighter as the charge grows and white
+        when the mini-turbo is ready.
+        """
+        if FASE < 1:
+            return img
+        mt = self.memory_tracker
+        level = 0
+        if mt.drift_state == 2:
+            level = 255
+        elif mt.drift_state == 1:
+            level = 60 + int(150 * min(mt.mt_charge, MT_CHARGE_MAX) / MT_CHARGE_MAX)
+        img = np.array(img, copy=True)
+        img[0:3, 0:12] = level
+        return img
+
     def send_transition(self, reward, terminal, trun, new_img):
+        new_img = self.mark_drift(new_img)
         # write into shared memory
 
         if self.reset_frame_buffer:
@@ -479,6 +528,7 @@ class DolphinInstance:
         self.best_rc = self.mem_race_com
         self.prev_rc = self.mem_race_com
         self.frames_no_best = 0
+        self.timeout_ref = self.mem_race_com
         self.prev_wall = bool(self.mem_bf0 & BF0_WALL)
         self.frames_off_wall = WALL_DEBOUNCE
         self.prev_falling = bool(self.mem_bf0 & BF0_FALLING)
@@ -495,7 +545,11 @@ class DolphinInstance:
         self.race_frames = 0           # frames since stage 2
         self.start_advance = None      # RaceCompletion gained in the first START_CHECK_FRAMES of the race
         self.terms = {}                # reward per term this episode
-        self.counts = {"choques_muro": 0, "caidas": 0, "salidas_hierba": 0, "salidas_hierba_malas": 0, "frames_hierba": 0}
+        self.counts = {"choques_muro": 0, "caidas": 0, "salidas_hierba": 0, "salidas_hierba_malas": 0, "frames_hierba": 0,
+                       "saltos": 0, "saltos_inutiles": 0, "derrapes": 0, "miniturbos": 0}
+        self.hop_pending = None        # frames since a hop that has not turned into a drift yet
+        self.prev_drifting = self.memory_tracker.drift_state > 0
+        self.prev_mt_boost = self.memory_tracker.mt_boost_timer
 
     def add_term(self, name, value):
         self.terms[name] = self.terms.get(name, 0.) + value
@@ -532,11 +586,25 @@ class DolphinInstance:
 
         # pick the state to reset to: random for training, in name order for evaluations
         save_states = [file for file in Path(save_states_path).rglob('*') if file.is_file() and ".s" in file.name]
-        if SAVESTATE_ORDER == "cycle":
+        if PROBE == "start":
+            # start probe: always the savestate before the start, pressing A at a different countdown frame each time
+            chosen = sorted(save_states, key=lambda f: f.name)[0]
+            self.probe_start_frame = PROBE_START_FRAMES[self.episode_counter % len(PROBE_START_FRAMES)]
+        elif SAVESTATE_ORDER == "cycle":
             save_states.sort(key=lambda f: f.name)
             chosen = save_states[self.episode_counter % len(save_states)]
         else:
             chosen = random.choice(save_states)
+        if PROBE:
+            self.probe_cd_frames = 0
+            self.probe_race_frames = 0
+            if not hasattr(self, "probe_file"):
+                self.probe_file = open(instance_info_folder / "probe.csv", "w", buffering=1)
+                self.probe_file.write("ep,frame,stage,cd_frames,race_frames,A,R,stick,rc,speed,rm_20,cdtimer,"
+                                      + ",".join(f"ks_{o:02x}" for o in (0x4, 0x8, 0xC, 0x10, 0x14)) + ","
+                                      + ",".join(f"km_{o:03x}" for o in range(0xF0, 0x118, 2)) + ",mt_old\n")
+            self.probe_file.write(f"# ep {self.episode_counter + 1} savestate {chosen.name} "
+                                  f"start_frame {getattr(self, 'probe_start_frame', '')}\n")
         self.episode_counter += 1
         self.savestate_name = chosen.name
         savestate.load_from_file(str(chosen))
@@ -592,8 +660,56 @@ class DolphinInstance:
                 # phases 1-3: items are not used in the race (ESTRATEGIA.md, "Objetos en las fases 1-3")
                 self.wii_dic["L"] = False
 
+        if PROBE:
+            self.probe_inputs()
+
         self.applied_action = action
         controller.set_gc_buttons(0, self.wii_dic)
+
+        if PROBE:
+            self.probe_log()
+
+    # ---------------- probe mode ----------------
+    def probe_inputs(self):
+        """Fixed input patterns that replace the agent's, to see which memory values react."""
+        stage = self.mem_race_stage
+        if stage == 1:
+            self.probe_cd_frames += 1
+        if stage == 2:
+            self.probe_race_frames += 1
+        d = self.wii_dic
+        d["L"] = False
+        d["Up"] = False
+        d["R"] = False
+        d["StickX"] = 0
+        if PROBE == "start":
+            start = self.probe_start_frame
+            d["A"] = True if start is None else (stage == 2 and self.probe_race_frames >= start)
+        elif PROBE == "drift":
+            d["A"] = True
+            if stage == 2:
+                f = self.probe_race_frames % 300
+                if 60 <= f < 75:       # hop turning right, so the drift goes right
+                    d["R"] = True
+                    d["StickX"] = 1
+                elif 75 <= f < 140:    # keep drifting tight (charges fastest) until the mini-turbo is ready, then release
+                    d["R"] = True
+                    d["StickX"] = 1
+                elif 240 <= f < 246:   # short tap of R going straight: a hop that does not become a drift
+                    d["R"] = True
+
+    def probe_log(self):
+        ks = self.memory_tracker.addresses.bitfield0 - 0x4   # KartState
+        km = self.memory_tracker.addresses.speed - 0x20      # KartMove
+        row = [self.episode_counter, self.ep_length, self.mem_race_stage, self.probe_cd_frames,
+               self.probe_race_frames, int(self.wii_dic["A"]), int(self.wii_dic["R"]), self.wii_dic["StickX"],
+               round(float(self.mem_race_com), 5), round(float(self.mem_speed), 3),
+               memory.read_u32(self.memory_tracker.addresses.stage - 0x8),      # RaceManager +0x20: race frames
+               self.memory_tracker.countdownTimer]
+        row += [memory.read_u32(ks + off) for off in (0x4, 0x8, 0xC, 0x10, 0x14)]
+        row += [memory.read_u16(km + off) for off in range(0xF0, 0x118, 2)]
+        row += [memory.read_u16(self.memory_tracker.addresses.miniturboCharge)]
+        self.probe_file.write(",".join(str(v) for v in row) + "\n")
 
     def get_reward_terminal_trun(self):
         if FASE >= 1:
@@ -640,7 +756,7 @@ class DolphinInstance:
         """
         Phase 1 of ESTRATEGIA.md: advance without crashing or getting stuck. Called every frame.
         Penalties only count while racing (stage 2), never in the intro or countdown.
-        Not implemented yet (addresses to verify): bad/boosted start rewards, useless hops, mini-turbos.
+        Start thresholds come from the start probe; the start-boost one is provisional.
         """
         reward = 0.
         terminal = False
@@ -659,12 +775,19 @@ class DolphinInstance:
             self.race_frames += 1
             if self.race_frames == START_CHECK_FRAMES and self.start_advance is None:
                 self.start_advance = rc - self.race_start_rc
+                if self.start_advance < F1_BAD_START_MAX:
+                    reward += self.add_term("salida", F1_BAD_START)
+                elif self.start_advance > F1_BOOST_START_MIN:
+                    reward += self.add_term("salida", F1_BOOST_START)
 
         # progress to max: only pay when RaceCompletion beats the best of the episode
         if rc > self.best_rc:
             if racing:
                 reward += self.add_term("progreso", F1_PROGRESS_K * (rc - self.best_rc))
             self.best_rc = rc
+        # timeout: frames without a real gain (creeping along a wall does not count)
+        if rc > self.timeout_ref + F1_TIMEOUT_MIN_GAIN:
+            self.timeout_ref = rc
             self.frames_no_best = 0
         elif racing:
             self.frames_no_best += 1
@@ -719,6 +842,30 @@ class DolphinInstance:
                     if frames_lost > 0:
                         self.counts["salidas_hierba_malas"] += 1
                         reward += self.add_term("hierba", max(F1_OFFROAD_CAP, F1_OFFROAD_PER_FRAME_LOST * frames_lost))
+
+        # hops and drifts: a hop must become a drift, and a drift pays when its mini-turbo fires
+        mt = self.memory_tracker
+        drifting = mt.drift_state > 0
+        if racing and self.mem_bf0 & BF0_HOP_START and self.hop_pending is None:
+            self.hop_pending = 0
+            self.counts["saltos"] += 1
+        if self.hop_pending is not None:
+            if drifting:
+                self.hop_pending = None
+            else:
+                self.hop_pending += 1
+                if self.hop_pending >= HOP_WINDOW:
+                    self.hop_pending = None
+                    if racing:
+                        reward += self.add_term("salto_inutil", F1_USELESS_HOP)
+                        self.counts["saltos_inutiles"] += 1
+        if racing and drifting and not self.prev_drifting:
+            self.counts["derrapes"] += 1
+        self.prev_drifting = drifting
+        if racing and mt.mt_boost_timer > 0 and self.prev_mt_boost == 0:
+            reward += self.add_term("miniturbo", F1_MINITURBO)
+            self.counts["miniturbos"] += 1
+        self.prev_mt_boost = mt.mt_boost_timer
 
         # end of the episode
         if rc >= 4.0:

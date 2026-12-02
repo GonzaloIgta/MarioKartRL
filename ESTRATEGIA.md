@@ -252,7 +252,16 @@ Medido en evaluación, sin exploración:
 - Cada partida manda un resumen (savestate, motivo del final, avance, choques, salidas a la hierba, recompensa por término) que va a TensorBoard (`recompensa/...`, `partida/...`), a `partidas.csv` y a `evaluar.py --fase 1`.
 - Probado con `evaluar.py --fase 1` y el modelo base del paso 3,25 M: los términos se activan y tienen valores razonables. Ese modelo pasa ~35 s por vuelta en la hierba. Ya no se queda quemado en la salida de s01.
 
-**Falta (segunda tanda):** recompensas de mala salida y salida con turbo (de momento solo se mide `avance_salida`, para fijar los umbrales), salto inútil y miniturbo (direcciones por verificar; `DolphinScript.py` ya tiene unas de miniturbo sin comprobar), y el contador `V` y el criterio de paso en `evaluar.py`.
+**Segunda tanda (hecha):** salida, salto inútil, miniturbo e indicador de derrape en la imagen. Direcciones comprobadas con el modo sonda (`evaluar.py --sonda drift|start`: mandos fijos y registro de memoria por frame):
+- Inicio de salto: `bitfield0 & 0x80` (un frame). En el aire: `0x80000`.
+- `KartMove+0xFC` estado del derrape (0 nada, 1 derrapando, 2 miniturbo listo), `+0xFE` carga del miniturbo (hasta 270; sube 5 por frame girando cerrado y 2 abriendo), `+0x102` turbo del miniturbo (empieza en 31 al soltar con el miniturbo listo). Soltar antes de 270 no da turbo.
+- Salida: `stage` 1 es la cuenta atrás (240 frames) y `stage` 2 empieza en el "¡YA!" (el contador de frames de carrera arranca ahí). Avance en los 90 frames tras el "¡YA!": pulsar el acelerador en cualquier momento probado de la cuenta atrás (0–220 frames) quema la salida (0,0000, ~2 s parado); pulsar justo en el "¡YA!" da 0,0099 y cada frame de retraso es peor. **No se ha visto ningún turbo de salida**: si existe, está en los últimos 20 frames de la cuenta atrás.
+- Umbrales: mala salida si avanza < 0,001 (−0,5); salida con turbo si > 0,0125 (+0,5, **provisional** hasta ver un turbo real).
+- Salto inútil −0,02 si en 30 frames no empieza a derrapar; miniturbo +0,1 al empezar su turbo.
+- Indicador de derrape: bloque de 3×12 píxeles arriba a la izquierda de la imagen (negro sin derrape, más claro según la carga, blanco con el miniturbo listo). Así la red no cambia.
+- Corregido: el timeout no saltaba al empujar contra un muro (el avance sube muy poco y reiniciaba el contador). Ahora solo lo reinicia un avance de al menos 0,002.
+
+**Falta:** el contador `V` y el criterio de paso a la fase 2 en `evaluar.py`; confirmar el turbo de salida.
 
 **Aprendido al probar:** las partidas no son deterministas, aunque la política no tenga azar: el mismo modelo desde el mismo savestate da resultados distintos. Por eso `evaluar.py` juega 3 partidas por savestate.
 

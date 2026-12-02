@@ -1396,8 +1396,9 @@ def main():
                     for term, value in (ep_tb.get("terminos") or {}).items():
                         tb.add_scalar(f"recompensa/{term}", value, steps)
                     for key in ("choques_muro", "caidas", "salidas_hierba", "salidas_hierba_malas", "frames_hierba",
-                                "frames_por_vuelta_ref"):
-                        if key in ep_tb:
+                                "frames_por_vuelta_ref", "saltos", "saltos_inutiles", "derrapes", "miniturbos",
+                                "avance_salida"):
+                        if ep_tb.get(key) is not None:
                             tb.add_scalar(f"partida/{key}", ep_tb[key], steps)
                     if ep_tb.get("race_completion_max") is not None and ep_tb.get("race_completion_inicio") is not None:
                         tb.add_scalar("partida/avance", ep_tb["race_completion_max"] - ep_tb["race_completion_inicio"], steps)
