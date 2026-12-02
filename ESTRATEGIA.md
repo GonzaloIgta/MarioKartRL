@@ -13,7 +13,7 @@ Documento en construcción: se va rellenando fase a fase según lo que se define
 
 ## Decisión transversal: acción de objeto disponible desde el principio
 
-El botón de objeto forma parte del espacio de acciones desde la fase 1, aunque no se premie su uso hasta la fase 4. Motivo: la capa de salida de la red tiene una neurona por acción, y así no hay que ampliarla ni arriesgar el warm start entre fases.
+El botón de objeto forma parte del espacio de acciones desde la fase 1, aunque no se premie su uso hasta la fase 4. Motivo: la capa de salida de la red tiene una neurona por acción, y así no hay que ampliarla ni arriesgar el warm start entre fases. En las fases 1–3 el botón existe pero no se pulsa en carrera (ver "Objetos en las fases 1–3").
 
 - Hoy hay 40 acciones (stick × R × Up × L). Si el botón de objeto es una dimensión nueva, pasan a 80.
 - Para mantener compatibles los índices antiguos, el factor nuevo debería ser el de mayor peso al codificar (`acción // 40`).
@@ -64,14 +64,14 @@ Además, en la evaluación sin exploración (paso 3,25 M) el agente llega a ~2,8
 - **Que no se vuelva un fin en sí mismo:** la recompensa es pequeña frente al progreso, una por derrape y solo si el miniturbo llega a usarse (no por cargarlo). Si aun así el agente derrapa en rectas o zigzaguea para cobrarlo, poner un tope por vuelta.
 - **Observación extra:** añadir a la observación si está derrapando y la carga del miniturbo (leídas de memoria). En la imagen de 140×75 en gris las chispas casi no se ven, así que la red no sabe si ya tiene el miniturbo cargado.
 
-### PENDIENTE: objetos en las fases 1–3
+### Objetos en las fases 1–3 (decidido: `L` desactivado hasta la fase 4)
 Visto en el entreno base: **gasta los objetos nada más cogerlos** (como `L` cambia casi en cada decisión, lo pulsa enseguida). Con una seta se tira a la hierba y con un plátano lo suelta delante de sí mismo. En las fases 1–3 no se premia usar objetos, así que solo estorban para aprender a conducir.
 
-Opciones:
-- **A (recomendada): `L` no hace nada en las fases 1–3.** La acción sigue existiendo (la red no cambia de tamaño y el warm start funciona), pero `apply_action` no pulsa `L` hasta la fase 4. El agente conduce sin objetos y en la fase 4 aprende a usarlos con sus propias recompensas. Lo que hay que vigilar: en la fase 4 el agente parte sin ninguna idea de cuándo usarlos.
-- **B: dejar `L` activo y castigar el uso inútil.** Por ejemplo, `-0.1` si lanza un plátano o concha y le golpea a él mismo en los siguientes 3 s. Es más complicado y no frena el gasto de setas.
-
-Excepción en las dos: durante la cuenta atrás, el bit de `L` controla el acelerador (ver "Salida").
+- **En las fases 1–3, `L` no hace nada en carrera.** La acción sigue existiendo (la red no cambia de tamaño y el warm start funciona), pero `apply_action` no pulsa `L`. El agente conduce sin usar objetos, aunque los coja de las cajas.
+- **En la fase 4 se activa** y aprende a usarlos con sus propias recompensas.
+- **Excepción:** durante la cuenta atrás, el bit de `L` controla el acelerador (ver "Salida"), también en las fases 1–3.
+- **A vigilar en la fase 4:** parte sin ninguna idea de cuándo usar objetos. Para la red, el bit de `L` no hacía nada, así que al principio lo pulsará sin criterio. Si cuesta, dar algo más de exploración al empezar la fase 4 (`--eps_inicio` más alto que en el resto de cambios de fase).
+- **Descartado:** dejar `L` activo y castigar el uso inútil (por ejemplo, que le golpee su propio plátano). Es más complicado y no evita que gaste las setas.
 
 ### Descartado en esta fase
 - Reward por velocidad bruta.
@@ -216,6 +216,7 @@ A 140×75 en escala de grises el agente no distinguirá qué objeto lleva ni el 
 - Aviso de concha roja (o de objeto que viene a por él).
 
 ### Acciones
+- **Activar `L` en carrera** (en las fases 1–3 estaba desactivado).
 - Comprobar si las 40 acciones actuales permiten **stick abajo + objeto** (lanzar hacia atrás). Si no, añadir esa combinación.
 
 ### Valores iniciales (a ajustar)
@@ -254,6 +255,7 @@ Nada de esto está implementado todavía; la estrategia está definida solo en e
 - Caída al vacío: flanco de `bitfield0 & 0x10`.
 - Mala salida y salida con turbo: guardar `RaceCompletion` al pasar `stage` a 2 y comparar a los 90 frames con los dos umbrales.
 - Acelerador en la cuenta atrás: en `apply_action`, mientras `stage < 2`, poner `A` = bit de `L` y no pulsar `L`.
+- Objetos: en `apply_action`, con `stage == 2`, no pulsar `L` salvo en la fase 4 (depende del selector de fase).
 - Salto inútil: guardar el frame de cada flanco de `R` y, si a los 30 frames no hay derrape, penalizar.
 - Miniturbo: flanco del temporizador de miniturbo. Añadir a la observación el estado de derrape y la carga del miniturbo.
 - Bonus por vuelta (+2): detectar el cambio de `currentLap`.
