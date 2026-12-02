@@ -242,9 +242,23 @@ Medido en evaluación, sin exploración:
 
 ---
 
+## Estado de la implementación
+
+**Fase 1, primera tanda (hecha):** `python BTR.py --fase 1` (con `--fase 0`, o sin la opción, es la recompensa original del repo).
+- Progreso a máximo, no avanzar, timeout de 700 frames, choque con muro (`bitfield0 & 0x60`, con filtro de 15 frames para no contar varias veces un roce), caída (`bitfield0 & 0x10`) y fuera de pista juzgado por el resultado. Todo solo con `stage == 2`.
+- Fuera de pista: el ritmo de referencia es desde el principio el **ritmo propio del agente por pista** (media de ~6000 frames), no el fijo de 2000 frames por vuelta. Con el fijo, un agente lento recibía castigo en cada salida aunque no perdiera tiempo respecto a su ritmo. Una salida no acaba hasta 5 frames seguidos en asfalto (la marca de hierba parpadea).
+- La detección de hierba del repo original (`isTouchingOffroad`) **nunca funcionaba**: no se leía `surfaceFlags` de memoria. Ya se lee.
+- Acelerador con el bit de `L` en la intro y la cuenta atrás, y `L` desactivado en carrera (fases 1–3).
+- Cada partida manda un resumen (savestate, motivo del final, avance, choques, salidas a la hierba, recompensa por término) que va a TensorBoard (`recompensa/...`, `partida/...`), a `partidas.csv` y a `evaluar.py --fase 1`.
+- Probado con `evaluar.py --fase 1` y el modelo base del paso 3,25 M: los términos se activan y tienen valores razonables. Ese modelo pasa ~35 s por vuelta en la hierba. Ya no se queda quemado en la salida de s01.
+
+**Falta (segunda tanda):** recompensas de mala salida y salida con turbo (de momento solo se mide `avance_salida`, para fijar los umbrales), salto inútil y miniturbo (direcciones por verificar; `DolphinScript.py` ya tiene unas de miniturbo sin comprobar), y el contador `V` y el criterio de paso en `evaluar.py`.
+
+**Aprendido al probar:** las partidas no son deterministas, aunque la política no tenga azar: el mismo modelo desde el mismo savestate da resultados distintos. Por eso `evaluar.py` juega 3 partidas por savestate.
+
 ## PENDIENTE: cambios de código
 
-Nada de esto está implementado todavía; la estrategia está definida solo en este documento. Se hará más adelante. Basado en `DolphinScript.py`, `DolphinEnv.py` y los argumentos de `BTR.py` (de `BTR.py` no se ha revisado el resto).
+Lista original de cambios. La fase 1 está hecha en parte (ver "Estado de la implementación"). Basado en `DolphinScript.py`, `DolphinEnv.py` y los argumentos de `BTR.py`.
 
 **`DolphinScript.py`**
 - Progreso a máximo: sustituye a los checkpoints discretos; guardar el máximo de `RaceCompletion` por episodio.

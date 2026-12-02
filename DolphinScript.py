@@ -61,7 +61,8 @@ alive_num = increment_alive()
 num_envs = int((instance_info_folder / 'num_envs.txt').read_text().strip())
 
 # connection settings and savestate order written by DolphinEnv (defaults = the original training setup)
-PORT_BASE, SHM_NAME, SAVESTATE_ORDER = 26330, "states_shm", "random"
+# FASE: 0 = original reward of the repo, 1-4 = curriculum phases of ESTRATEGIA.md
+PORT_BASE, SHM_NAME, SAVESTATE_ORDER, FASE = 26330, "states_shm", "random", 0
 ipc_path = instance_info_folder / 'ipc.txt'
 if ipc_path.exists():
     ipc_lines = ipc_path.read_text().split()
@@ -69,6 +70,27 @@ if ipc_path.exists():
     SHM_NAME = ipc_lines[1]
     if len(ipc_lines) > 2:
         SAVESTATE_ORDER = ipc_lines[2]
+    if len(ipc_lines) > 3:
+        FASE = int(ipc_lines[3])
+
+# ---- phase 1 reward constants (ESTRATEGIA.md, fase 1) ----
+F1_PROGRESS_K = 10.          # reward per unit of RaceCompletion beyond the best so far (0.1 lap = +1)
+F1_NO_ADVANCE = -0.001       # per frame racing without RaceCompletion going up
+F1_TIMEOUT_FRAMES = 700      # frames racing without beating the best RaceCompletion -> -1 and end
+F1_WALL = -0.1               # per wall hit (edge of touching a wall)
+F1_FALL = -0.5               # per fall off the track (edge)
+F1_OFFROAD_PER_FRAME_LOST = -0.01  # per frame lost in an offroad excursion that was no shortcut
+F1_OFFROAD_CAP = -2.         # max penalty per excursion
+F1_V_REF = 1. / 2000.        # starting reference on-track progress (RaceCompletion per frame): 1 lap ~ 2000 frames
+F1_V_REF_FRAMES = 6000.      # the reference becomes the agent's own on-track pace, averaged over ~this many frames
+WALL_DEBOUNCE = 15           # frames without touching a wall before a new contact counts as a new hit
+OFFROAD_DEBOUNCE = 5         # on-road frames in a row needed to end an offroad excursion (ignores flicker)
+START_CHECK_FRAMES = 90      # frames after the race starts at which the start is measured
+# KartState bitfield0 bits (REVISION_ESTRATEGIA.md): 0x40 touching wall, 0x20 wall type 3, 0x10 falling out
+BF0_WALL = 0x40 | 0x20
+BF0_FALLING = 0x10
+# KartCollide surfaceFlags bit for offroad, as used by the original isTouchingOffroad
+SURFACE_OFFROAD = 1 << 6
 
 log_path = instance_info_folder / f'slave_{id}.log'
 def log_exc(exc: BaseException):
@@ -133,6 +155,7 @@ class Memory:
             self.leanRot = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x294])
 
             # KartState
+            self.bitfield0 = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x4, 0x4])
             self.bitfield2 = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x4, 0xC])
 
             # KartCollide
@@ -203,6 +226,7 @@ class Memory:
         self.leanRot: float = 0.0
 
         # KartState
+        self.bitfield0: int = 0
         self.bitfield2: int = 0
         self.isWheelie = False
 
@@ -265,8 +289,10 @@ class Memory:
 
         self.offroadInvincibility = memory.read_u16(self.addresses.offroadInvincibility)
 
-        # KartCollide
-        self.isTouchingOffroad = self.surfaceFlags & (1 << (7 - 1)) != 0
+        # KartState / KartCollide (surfaceFlags was never read in the original, so isTouchingOffroad was always False)
+        self.bitfield0 = memory.read_u32(self.addresses.bitfield0)
+        self.surfaceFlags = memory.read_u32(self.addresses.surfaceFlags)
+        self.isTouchingOffroad = self.surfaceFlags & SURFACE_OFFROAD != 0
 
         # Misc
         self.mushroomCount = memory.read_u32(self.addresses.mushroomCount)
@@ -399,6 +425,12 @@ class DolphinInstance:
                 "race_completion_inicio": round(float(self.start_race_com), 4),
                 "posicion": int(self.mem_race_pos),
                 "frames": int(self.ep_length),
+                "fase": FASE,
+                "avance_salida": None if self.start_advance is None else round(float(self.start_advance), 5),
+                "terminos": {k: round(v, 4) for k, v in self.terms.items()},
+                # agent's own on-track pace used to judge offroad excursions, as frames per lap
+                "frames_por_vuelta_ref": round(1. / max(getattr(self, "v_track", F1_V_REF), 1e-5)),
+                **self.counts,
             }
         self.conn.send((reward, terminal, trun, info))
 
@@ -440,6 +472,34 @@ class DolphinInstance:
         self.mem_touching_offroad = self.memory_tracker.isTouchingOffroad
 
         self.mem_race_stage = self.memory_tracker.stage
+        self.mem_bf0 = self.memory_tracker.bitfield0
+
+    def reset_phase_state(self):
+        """Per-episode state for the curriculum rewards (fase >= 1)."""
+        self.best_rc = self.mem_race_com
+        self.prev_rc = self.mem_race_com
+        self.frames_no_best = 0
+        self.prev_wall = bool(self.mem_bf0 & BF0_WALL)
+        self.frames_off_wall = WALL_DEBOUNCE
+        self.prev_falling = bool(self.mem_bf0 & BF0_FALLING)
+        self.in_offroad = False
+        self.offroad_frames = 0
+        self.offroad_rc0 = 0.
+        self.offroad_rc_end = 0.
+        self.onroad_streak = 0
+        if not hasattr(self, "v_track"):
+            # agent's own on-track pace; kept across episodes (one Dolphin = one moving average)
+            self.v_track = F1_V_REF
+        self.race_start_rc = None      # RaceCompletion when the race (stage 2) started, if seen
+        self.starts_before_race = self.mem_race_stage < 2  # only then can the start be measured
+        self.race_frames = 0           # frames since stage 2
+        self.start_advance = None      # RaceCompletion gained in the first START_CHECK_FRAMES of the race
+        self.terms = {}                # reward per term this episode
+        self.counts = {"choques_muro": 0, "caidas": 0, "salidas_hierba": 0, "salidas_hierba_malas": 0, "frames_hierba": 0}
+
+    def add_term(self, name, value):
+        self.terms[name] = self.terms.get(name, 0.) + value
+        return value
 
     def reset(self):
 
@@ -487,6 +547,7 @@ class DolphinInstance:
         self.max_race_com = self.mem_race_com
         self.start_race_com = self.mem_race_com
         self.end_reason = ""
+        self.reset_phase_state()
 
         # move our current checkpoint to where we are based on spawn location
         while self.mem_race_com > self.checkpoints[self.current_checkpoint]:
@@ -522,10 +583,22 @@ class DolphinInstance:
         self.wii_dic["Up"] = self.up_values[up_idx]
         self.wii_dic["L"] = self.l_values[l_idx]
 
+        if FASE >= 1:
+            if self.mem_race_stage < 2:
+                # intro and countdown: the L bit is the accelerator, so the agent can time its start
+                self.wii_dic["A"] = self.l_values[l_idx]
+                self.wii_dic["L"] = False
+            elif FASE < 4:
+                # phases 1-3: items are not used in the race (ESTRATEGIA.md, "Objetos en las fases 1-3")
+                self.wii_dic["L"] = False
+
         self.applied_action = action
         controller.set_gc_buttons(0, self.wii_dic)
 
     def get_reward_terminal_trun(self):
+        if FASE >= 1:
+            return self.reward_fase1()
+
         reward = 0.
         terminal = False
         trun = False
@@ -560,6 +633,106 @@ class DolphinInstance:
             self.end_reason = "atasco"
 
         self.frames_since_chkpt += 1
+
+        return reward, terminal, trun
+
+    def reward_fase1(self):
+        """
+        Phase 1 of ESTRATEGIA.md: advance without crashing or getting stuck. Called every frame.
+        Penalties only count while racing (stage 2), never in the intro or countdown.
+        Not implemented yet (addresses to verify): bad/boosted start rewards, useless hops, mini-turbos.
+        """
+        reward = 0.
+        terminal = False
+        trun = False
+
+        self.get_mem_values()
+        self.ep_length += 1
+        rc = self.mem_race_com
+        self.max_race_com = max(self.max_race_com, rc)
+        racing = self.mem_race_stage == 2
+
+        # start of the race: measure how much it advances in the first frames (to set the start thresholds)
+        if racing and self.starts_before_race:
+            if self.race_start_rc is None:
+                self.race_start_rc = rc
+            self.race_frames += 1
+            if self.race_frames == START_CHECK_FRAMES and self.start_advance is None:
+                self.start_advance = rc - self.race_start_rc
+
+        # progress to max: only pay when RaceCompletion beats the best of the episode
+        if rc > self.best_rc:
+            if racing:
+                reward += self.add_term("progreso", F1_PROGRESS_K * (rc - self.best_rc))
+            self.best_rc = rc
+            self.frames_no_best = 0
+        elif racing:
+            self.frames_no_best += 1
+
+        # not advancing (stopped, backwards, falling): small cost per frame
+        if racing and rc <= self.prev_rc + 1e-6:
+            reward += self.add_term("no_avanzar", F1_NO_ADVANCE)
+        # agent's own on-track pace (reference for offroad excursions); lap-line jumps of RaceCompletion are skipped
+        delta_rc = rc - self.prev_rc
+        if racing and not self.in_offroad and not self.mem_touching_offroad and abs(delta_rc) < 0.01:
+            self.v_track += (delta_rc - self.v_track) / F1_V_REF_FRAMES
+        self.prev_rc = rc
+
+        # wall: once per hit; scraping along a wall flickers the bit, so a new hit needs a gap without wall first
+        wall = bool(self.mem_bf0 & BF0_WALL)
+        if racing and wall and not self.prev_wall and self.frames_off_wall >= WALL_DEBOUNCE:
+            reward += self.add_term("muro", F1_WALL)
+            self.counts["choques_muro"] += 1
+        self.frames_off_wall = 0 if wall else self.frames_off_wall + 1
+        self.prev_wall = wall
+
+        # fall off the track: once per fall; it also cancels an offroad excursion in progress
+        falling = bool(self.mem_bf0 & BF0_FALLING)
+        if racing and falling and not self.prev_falling:
+            reward += self.add_term("caida", F1_FALL)
+            self.counts["caidas"] += 1
+            self.in_offroad = False
+        self.prev_falling = falling
+
+        # offroad excursion, judged on its result when it ends: compared with the agent's own on-track pace
+        offroad = racing and not falling and self.mem_touching_offroad
+        if offroad and not self.in_offroad:
+            self.in_offroad = True
+            self.offroad_frames = 0
+            self.onroad_streak = 0
+            self.offroad_rc0 = rc
+        elif self.in_offroad:
+            if offroad:
+                # back on grass after a short on-road flicker: those frames belong to the excursion
+                self.offroad_frames += self.onroad_streak + 1
+                self.onroad_streak = 0
+            else:
+                if self.onroad_streak == 0:
+                    self.offroad_rc_end = rc
+                self.onroad_streak += 1
+                if self.onroad_streak >= OFFROAD_DEBOUNCE:
+                    self.in_offroad = False
+                    self.counts["salidas_hierba"] += 1
+                    v_ref = max(self.v_track, 1e-5)
+                    frames_lost = self.offroad_frames - (self.offroad_rc_end - self.offroad_rc0) / v_ref
+                    self.counts["frames_hierba"] += self.offroad_frames
+                    if frames_lost > 0:
+                        self.counts["salidas_hierba_malas"] += 1
+                        reward += self.add_term("hierba", max(F1_OFFROAD_CAP, F1_OFFROAD_PER_FRAME_LOST * frames_lost))
+
+        # end of the episode
+        if rc >= 4.0:
+            terminal = True
+            self.end_reason = "meta"
+        elif self.mem_race_stage == 4:
+            terminal = True
+            self.end_reason = "carrera_cerrada"
+        elif self.frames_no_best > F1_TIMEOUT_FRAMES:
+            # an excursion that ends in a timeout is not judged: the timeout already punishes it
+            self.in_offroad = False
+            reward += self.add_term("atasco", -1.)
+            terminal = True
+            self.end_reason = "atasco"
 
         return reward, terminal, trun
 

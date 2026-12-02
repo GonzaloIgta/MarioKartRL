@@ -1192,6 +1192,8 @@ def main():
     # replay buffer size in transitions. Frame storage is 1.25x this (75x140 uint8 each, ~10.5KB):
     # 1048576 ≈ 13.8GB of RAM, 524288 ≈ 6.9GB (use this on 16GB machines)
     parser.add_argument('--mem_size', type=int, default=1048576)
+    # reward: 0 = original of the repo, 1-4 = curriculum phases of ESTRATEGIA.md
+    parser.add_argument('--fase', type=int, default=0)
     # continue from a saved model (its folder, step count and exploration level)
     parser.add_argument('--cargar', type=str, default=None,
                         help="Path of a .model to continue from. The run continues in that model's folder.")
@@ -1294,7 +1296,7 @@ def main():
         device = torch.device(device_name)
         print(f"\nDevice: {device}")
 
-    env = DolphinEnv(envs)
+    env = DolphinEnv(envs, fase=args.fase)
     print(env.observation_space)
     print(env.action_space[0])
 
@@ -1390,6 +1392,15 @@ def main():
                 scores_temp.append(scores_count[i])
                 if tb is not None:
                     tb.add_scalar("partida/puntuacion", scores_count[i], steps)
+                    ep_tb = info["ep_info"][i] or {}
+                    for term, value in (ep_tb.get("terminos") or {}).items():
+                        tb.add_scalar(f"recompensa/{term}", value, steps)
+                    for key in ("choques_muro", "caidas", "salidas_hierba", "salidas_hierba_malas", "frames_hierba",
+                                "frames_por_vuelta_ref"):
+                        if key in ep_tb:
+                            tb.add_scalar(f"partida/{key}", ep_tb[key], steps)
+                    if ep_tb.get("race_completion_max") is not None and ep_tb.get("race_completion_inicio") is not None:
+                        tb.add_scalar("partida/avance", ep_tb["race_completion_max"] - ep_tb["race_completion_inicio"], steps)
                 if episodes_csv is not None:
                     ep = info["ep_info"][i] or {}
                     episodes_csv.write(f"{steps},{episodes},{scores_count[i]:.4f},{ep.get('savestate', '')},"

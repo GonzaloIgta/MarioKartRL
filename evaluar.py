@@ -2,8 +2,8 @@
 Evalúa un modelo guardado SIN exploración (ni acciones al azar ni ruido de la red), desde cada savestate.
 
 Puede correr a la vez que un entreno: usa su propia carpeta (evaluacion/), su propio Dolphin, otro puerto
-y otra memoria compartida. Como Dolphin es determinista y la política no tiene azar, una partida por
-savestate ya da el resultado exacto de ese modelo.
+y otra memoria compartida. Aunque la política no tiene azar, las partidas no salen idénticas (el momento
+en que llega cada acción a Dolphin varía un poco), así que se juegan varias por savestate.
 
 Uso:
     python evaluar.py                      # último modelo del entreno más reciente
@@ -24,8 +24,9 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-INSTANCE = ROOT / "evaluacion"
+ROOT = Path(__file__).resolve().parent  # code (DolphinScript.py, BTR.py) comes from here
+RES = ROOT  # Dolphin, savestates, ROM and trainings; --recursos changes it
+INSTANCE = RES / "evaluacion"
 STEPS_PER_SAVE = 250000  # BTR.py guarda el modelo cada 250k pasos y lo nombra _<n>M (n = pasos // 250k)
 
 
@@ -33,9 +34,16 @@ def parse_args():
     p = argparse.ArgumentParser(description="Evalúa un modelo sin exploración.")
     p.add_argument("--modelo", type=str, default=None,
                    help="Ruta del .model. Por defecto, el último del entreno más reciente.")
-    p.add_argument("--repeticiones", type=int, default=1,
-                   help="Partidas por savestate. Con 1 basta: sin azar, repetir da lo mismo.")
+    p.add_argument("--repeticiones", type=int, default=3,
+                   help="Partidas por savestate (no salen idénticas aunque no haya azar).")
     p.add_argument("--puerto", type=int, default=26400, help="Puerto base, distinto del del entreno (26330).")
+    p.add_argument("--recursos", type=str, default=None,
+                   help="Carpeta con dolphin0, MarioKartSaveStates, game y los entrenos, si no es la de este script "
+                        "(por ejemplo, para probar el código de otra rama).")
+    p.add_argument("--max_partidas", type=int, default=None,
+                   help="Parar tras este número de partidas (para pruebas rápidas).")
+    p.add_argument("--fase", type=int, default=0,
+                   help="Recompensa con la que se puntúa: 0 = la original del repo, 1-4 = fases de ESTRATEGIA.md.")
     # arquitectura: tiene que coincidir con la del entreno (estos son los valores de serie de BTR.py)
     p.add_argument("--model_size", type=float, default=2)
     p.add_argument("--linear_size", type=int, default=512)
@@ -48,7 +56,7 @@ def parse_args():
 
 
 def latest_model():
-    runs = [d for d in ROOT.glob("BTR_*") if d.is_dir() and any(d.glob("*.model"))]
+    runs = [d for d in RES.glob("BTR_*") if d.is_dir() and any(d.glob("*.model"))]
     if not runs:
         sys.exit("No hay ningún modelo guardado todavía (se guarda cada 250.000 pasos).")
     run = max(runs, key=lambda d: max(m.stat().st_mtime for m in d.glob("*.model")))
@@ -72,12 +80,12 @@ def prepare_instance():
     INSTANCE.mkdir(exist_ok=True)
     shutil.copy2(ROOT / "DolphinScript.py", INSTANCE / "DolphinScript.py")
     if not (INSTANCE / "MarioKartSaveStates").exists():
-        shutil.copytree(ROOT / "MarioKartSaveStates", INSTANCE / "MarioKartSaveStates", copy_function=link_or_copy)
+        shutil.copytree(RES / "MarioKartSaveStates", INSTANCE / "MarioKartSaveStates", copy_function=link_or_copy)
     if not (INSTANCE / "dolphin0").exists():
         print("Copiando Dolphin para la evaluación (solo la primera vez)...")
         try:
             # WiiSD.raw y play_rec.dat los tiene abiertos el Dolphin del entreno; Dolphin los crea si faltan
-            shutil.copytree(ROOT / "dolphin0", INSTANCE / "dolphin0",
+            shutil.copytree(RES / "dolphin0", INSTANCE / "dolphin0",
                             ignore=shutil.ignore_patterns("Cache", "Logs", "Dump", "ScreenShots", "StateSaves",
                                                           "logg.txt", "WiiSD.raw", "play_rec.dat"))
         except shutil.Error as e:
@@ -101,11 +109,17 @@ def kill_eval_dolphins():
 
 def main():
     args = parse_args()
+    global RES, INSTANCE
+    if args.recursos:
+        RES = Path(args.recursos).resolve()
+        INSTANCE = RES / "evaluacion"
     model_path = Path(args.modelo).resolve() if args.modelo else latest_model()
     run_dir = model_path.parent
     steps = model_steps(model_path)
     savestates = prepare_instance()
     target = len(savestates) * args.repeticiones
+    if args.max_partidas:
+        target = min(target, args.max_partidas)
     print(f"Modelo: {model_path.name}" + (f" (paso {steps:,})".replace(",", ".") if steps else ""))
     print(f"Partidas: {target} ({len(savestates)} savestates × {args.repeticiones})\n")
 
@@ -119,8 +133,8 @@ def main():
     env = None
     results = []
     try:
-        env = DolphinEnv(1, project_folder=INSTANCE, games_folder=ROOT / "game",
-                         port_base=args.puerto, shm_name="eval_shm", savestate_order="cycle")
+        env = DolphinEnv(1, project_folder=INSTANCE, games_folder=RES / "game",
+                         port_base=args.puerto, shm_name="eval_shm", savestate_order="cycle", fase=args.fase)
         agent = Agent(n_actions=env.action_space[0].n, input_dims=[4, 75, 140], device=device, num_envs=1,
                       agent_name="evaluacion", total_frames=1, testing=True, batch_size=32,
                       maxpool_size=args.maxpool_size, spectral=args.spectral, taus=args.taus,
@@ -155,12 +169,24 @@ def main():
                     "avance": None if rc is None or rc0 is None else round(max(0., rc - rc0), 2),
                     "posicion": ep.get("posicion"),
                     "segundos_juego": None if ep.get("frames") is None else round(ep["frames"] / 60, 1),
+                    "choques_muro": ep.get("choques_muro"),
+                    "caidas": ep.get("caidas"),
+                    "salidas_hierba": ep.get("salidas_hierba"),
+                    "salidas_hierba_malas": ep.get("salidas_hierba_malas"),
+                    "frames_hierba": ep.get("frames_hierba"),
+                    "frames_por_vuelta_ref": ep.get("frames_por_vuelta_ref"),
+                    "avance_salida": ep.get("avance_salida"),
+                    "terminos": ep.get("terminos") or "",
                 }
                 results.append(row)
                 print(f"  {len(results):>2}/{target}  {row['savestate']:<12} {row['fin']:<16} "
                       f"puntuación {row['puntuacion']:>6}  llega a vuelta {row['vueltas']}  "
-                      f"avanza {row['avance']}  posición {row['posicion']}",
+                      f"avanza {row['avance']}  posición {row['posicion']}  muro {row['choques_muro']}  "
+                      f"hierba mala {row['salidas_hierba_malas']}/{row['salidas_hierba']} "
+                      f"({row['frames_hierba']} frames, ref {row['frames_por_vuelta_ref']} frames/vuelta)",
                       flush=True)
+                if row["terminos"]:
+                    print(f"        recompensa por término: {row['terminos']}", flush=True)
                 score = 0.
         print(f"\nTerminado en {time.time() - t0:.0f} s.")
     finally:
@@ -189,10 +215,13 @@ def main():
         "pct_atasco": round(100 * sum(1 for r in results if r["fin"] == "atasco") / n, 1),
         "vueltas_media": round(sum(r["vueltas"] or 0 for r in results) / n, 2),
         "avance_medio": round(sum(r["avance"] or 0 for r in results) / n, 2),
+        "fase": args.fase,
     }
+    laps = sum(r["avance"] or 0 for r in results)
+    summary["choques_muro_por_vuelta"] = round(sum(r["choques_muro"] or 0 for r in results) / laps, 2) if laps > 0 else ""
     print("\nResumen")
     for k in ("puntuacion_media", "vueltas_media", "avance_medio", "pct_meta", "pct_victorias",
-              "posicion_media_meta", "pct_atasco"):
+              "posicion_media_meta", "pct_atasco", "choques_muro_por_vuelta"):
         print(f"  {k:<20} {summary[k]}")
 
     def append_csv(path, rows):
