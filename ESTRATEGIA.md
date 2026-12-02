@@ -36,6 +36,8 @@ El modelo parte de cero y "tonto". Meta de la fase: que avance por la pista, sin
 | Caída al vacío | **Penalización por flanco** al caerse de la pista (una vez por caída, al empezar). Mientras reaparece, además, sigue sumando la penalización de "no avanzar". |
 | Mala salida | **Penalización única** si al empezar la carrera el agente no arranca: acelerar antes de tiempo hace que el kart se quede trompeando en la salida. |
 | Salida con turbo | **Recompensa única** si consigue el turbo de salida (acelerar en el momento justo de la cuenta atrás). |
+| Salto inútil | **Penalización muy pequeña por flanco** cada vez que pulsa `R` (salto) y ese salto no acaba en derrape. |
+| Miniturbo | **Recompensa pequeña** cada vez que un derrape termina en miniturbo. Una vez por derrape. |
 
 ### Salida
 Hoy solo 1 de los 8 savestates (s01) empieza antes de la salida, así que el agente casi no la practica.
@@ -52,6 +54,16 @@ Solución, sin añadir acciones a la red:
 - Desde `stage == 2`, todo vuelve a ser como ahora: `A` siempre pulsado y `L` = usar objeto.
 - El agente sabe en qué momento de la cuenta atrás está por los números grandes de la pantalla (3, 2, 1), que se deberían ver en la imagen de 140×75 con 4 frames apilados. **Pendiente de comprobar** mirando las observaciones guardadas.
 
+### Saltos y derrape
+Visto en el entreno base (paso ~3,5 M): el agente **pega saltitos todo el rato y no derrapa**. En moto, pulsar `R` da un salto; mantenerlo mientras gira inicia el derrape, y soltarlo tras cargar da el miniturbo. El agente decide `R` cada 4 frames: si cambia a menudo, salta una y otra vez; para derrapar tendría que mantenerlo ~10–15 decisiones seguidas girando. No lo aprende solo porque saltar casi no cuesta, el miniturbo da poco y tarde frente al progreso, y las acciones al azar le sueltan `R` a mitad de derrape.
+
+Además, en la evaluación sin exploración (paso 3,25 M) el agente llega a ~2,85 vueltas pero tan lento (12º) que la carrera se cierra antes de que llegue a meta. Derrapar bien es la mayor ganancia de velocidad que le queda.
+
+- **Salto inútil:** al pulsar `R` (flanco), si en los **30 frames** siguientes no ha empezado un derrape, se aplica la penalización una vez. Saltar para derrapar no cuesta nada.
+- **Miniturbo:** al empezar el turbo del miniturbo (flanco del temporizador de miniturbo), se da la recompensa. Las motos solo tienen un nivel de miniturbo, así que no hay niveles que premiar distinto.
+- **Que no se vuelva un fin en sí mismo:** la recompensa es pequeña frente al progreso, una por derrape y solo si el miniturbo llega a usarse (no por cargarlo). Si aun así el agente derrapa en rectas o zigzaguea para cobrarlo, poner un tope por vuelta.
+- **Observación extra:** añadir a la observación si está derrapando y la carga del miniturbo (leídas de memoria). En la imagen de 140×75 en gris las chispas casi no se ven, así que la red no sabe si ya tiene el miniturbo cargado.
+
 ### Descartado en esta fase
 - Reward por velocidad bruta.
 - Penalización específica por velocidad = 0 (sustituida por la de "no avanzar" medida por progreso).
@@ -65,6 +77,8 @@ Solución, sin añadir acciones a la red:
 - Caída al vacío: `-0.5` por caída.
 - Mala salida: `-0.5`, una vez por carrera.
 - Salida con turbo: `+0.5`, una vez por carrera. Simétrico con la mala salida y pequeño frente al progreso de una vuelta (+10), para que no compense arriesgar la salida a costa de lo demás.
+- Salto inútil: `-0.02` por salto (unos 4 frames de progreso). Basta para que deje de saltar sin motivo, sin que le dé miedo derrapar.
+- Miniturbo: `+0.1` por miniturbo (unos 20 frames de progreso), del orden de lo que gana en velocidad.
 
 ### Puntos a comprobar al implementar
 - `wall_collide` es un bitfield (`m_types`): verificar qué bit corresponde realmente al muro antes de usarlo.
@@ -74,6 +88,7 @@ Solución, sin añadir acciones a la red:
 - Fuera de pista: localizar en memoria el tipo de suelo que pisan las ruedas (en los datos de colisión del kart). En Mario Kart Wii el terreno lento son los tipos de colisión de offroad débil, normal y fuerte. Comprobarlo en Dolphin conduciendo a mano por hierba y por asfalto.
 - Caída al vacío: usar el flanco de `bitfield0 & 0x10` ("fuera de pista antes de reaparecer", ver REVISION_ESTRATEGIA.md). Comprobar en Dolphin que se activa al caer y no en otros casos.
 - Mala salida y salida con turbo: comprobar cuánto avanza `RaceCompletion` en 90 frames con una salida quemada, una normal y una con turbo, y fijar los dos umbrales entre ellas.
+- Saltos y derrape: localizar en memoria el estado de derrape del kart (salto, derrapando) y la carga y el temporizador del miniturbo (en el movimiento del kart). Comprobar en Dolphin, jugando a mano, que el salto, el derrape y el miniturbo se distinguen bien.
 
 ### Criterio de paso a la fase 2
 Medido en evaluación (`--eval_envs 10`, sin exploración), desde savestates con salidas distintas:
@@ -204,7 +219,7 @@ Medido en evaluación, sin exploración:
 ---
 
 ## Antes de entrenar
-- **Programar la evaluación greedy** (sin exploración): todos los criterios de paso se miden con ella y hoy no existe en `BTR.py`.
+- **Evaluación greedy** (sin exploración): hecha en `evaluar.py`. Juega una partida desde cada savestate sin acciones al azar ni ruido de la red, y puede correr a la vez que el entreno. Mide puntuación, hasta qué vuelta llega, cuánto avanza, % de metas, % de victorias y % de atascos. Falta añadirle los choques con muro por vuelta y el contador `V` de la fase 1.
 - **Entrenar también con la recompensa original del repo** como base de comparación, para saber si el currículo por fases mejora de verdad.
 
 ---
@@ -222,6 +237,8 @@ Nada de esto está implementado todavía; la estrategia está definida solo en e
 - Caída al vacío: flanco de `bitfield0 & 0x10`.
 - Mala salida y salida con turbo: guardar `RaceCompletion` al pasar `stage` a 2 y comparar a los 90 frames con los dos umbrales.
 - Acelerador en la cuenta atrás: en `apply_action`, mientras `stage < 2`, poner `A` = bit de `L` y no pulsar `L`.
+- Salto inútil: guardar el frame de cada flanco de `R` y, si a los 30 frames no hay derrape, penalizar.
+- Miniturbo: flanco del temporizador de miniturbo. Añadir a la observación el estado de derrape y la carga del miniturbo.
 - Bonus por vuelta (+2): detectar el cambio de `currentLap`.
 - Meta: cambiar `=` por `+=` y añadir el bonus por quedar 1º (+4).
 - Adelantamientos: guardar `race_position` previo y comparar (+0.3 al ganar puesto, -0.5 al perderlo).
@@ -247,5 +264,6 @@ Nada de esto está implementado todavía; la estrategia está definida solo en e
 - Qué bit de `wall_collide` es el del muro.
 - Dirección del tipo de suelo bajo las ruedas (offroad) y del estado de turbo de seta o estrella.
 - Grabar savestates en la cuenta atrás para practicar la salida.
+- Direcciones del estado de derrape y del miniturbo (carga y temporizador).
 - Direcciones de memoria de la fase 4: giro de CPUs, giro/caída del agente, objeto que lleva, aviso de roja y tiempos de vuelta.
 - Que `RaceCompletion` y `currentLap` no saltan al cambiar de vuelta ni en respawns.
