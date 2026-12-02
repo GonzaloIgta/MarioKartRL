@@ -14,6 +14,8 @@ from torch import nn as nn, Tensor
 from torch.nn import init
 from math import sqrt
 import math
+import re
+from pathlib import Path
 import matplotlib.pyplot as plt
 from DolphinEnv import DolphinEnv
 
@@ -912,6 +914,8 @@ class Agent:
         self.loss_sum = 0.
         self.q_sum = 0.
         self.learn_n = 0
+        # when continuing from a saved model the replay memory starts empty: wait for this many transitions
+        self.fill_before_learning = 0
 
         self.replay_ratio_cnt = 0
         self.eval_mode = False
@@ -995,7 +999,7 @@ class Agent:
                 self.learn_call()
 
     def learn_call(self):
-        if self.env_steps < self.min_sampling_size:
+        if self.env_steps < self.min_sampling_size or self.memory.capacity < self.fill_before_learning:
             return
 
         self.reset_noise(self.tgt_net)
@@ -1132,7 +1136,8 @@ def non_default_args(args, parser):
         user_val = getattr(args, arg)
         default_val = parser.get_default(arg)
         if user_val != default_val and default_val != "NameThisGame" and arg != "include_evals" and arg != "eval_envs"\
-                and arg != "num_eval_episodes" and arg != "analy":
+                and arg != "num_eval_episodes" and arg != "analy"\
+                and arg not in ("cargar", "pasos_inicio", "eps_inicio", "relleno"):
 
             result.append(f"{arg}={user_val}")
     return ', '.join(result)
@@ -1187,6 +1192,15 @@ def main():
     # replay buffer size in transitions. Frame storage is 1.25x this (75x140 uint8 each, ~10.5KB):
     # 1048576 ≈ 13.8GB of RAM, 524288 ≈ 6.9GB (use this on 16GB machines)
     parser.add_argument('--mem_size', type=int, default=1048576)
+    # continue from a saved model (its folder, step count and exploration level)
+    parser.add_argument('--cargar', type=str, default=None,
+                        help="Path of a .model to continue from. The run continues in that model's folder.")
+    parser.add_argument('--pasos_inicio', type=int, default=None,
+                        help="Steps the loaded model had. Default: read from its name (_<n>M = n x 250000).")
+    parser.add_argument('--eps_inicio', type=float, default=None,
+                        help="Exploration (epsilon) to restart with. Default: where the normal schedule would be.")
+    parser.add_argument('--relleno', type=int, default=50000,
+                        help="When continuing, transitions to collect before learning again (the memory starts empty).")
 
     args = parser.parse_args()
 
@@ -1232,7 +1246,17 @@ def main():
     testing = args.testing
 
     # creates new directory for results and models
-    if not testing:
+    resume_path = None
+    if args.cargar:
+        resume_path = Path(args.cargar).resolve()
+        if not resume_path.exists():
+            raise FileNotFoundError(f"No existe el modelo {resume_path}")
+
+    if resume_path is not None and not testing:
+        # continue in the loaded model's folder: same logs, TensorBoard and model numbering
+        os.chdir(resume_path.parent)
+        print(f"Continuing in directory: {resume_path.parent}")
+    elif not testing:
         counter = 0
         while True:
             if counter == 0:
@@ -1283,14 +1307,42 @@ def main():
                   munch_alpha=munch_alpha, grad_clip=grad_clip, imagex=140, imagey=75, spi=spi,
                   max_mem_size=args.mem_size)
 
+    start_steps = 0
+    if resume_path is not None:
+        if args.pasos_inicio is not None:
+            start_steps = args.pasos_inicio
+        else:
+            m = re.search(r"_(\d+)M\.model$", resume_path.name)
+            if not m:
+                raise ValueError("No se puede saber los pasos del modelo por su nombre: usa --pasos_inicio")
+            start_steps = int(m.group(1)) * 250000
+        start_steps -= start_steps % num_envs
+        agent.load_models(str(resume_path))
+        agent.env_steps = start_steps
+        if args.eps_inicio is not None:
+            agent.epsilon.eps = args.eps_inicio
+        else:
+            # where EpsilonGreedy.update_eps would have taken it after start_steps updates
+            e0, ef = agent.epsilon.eps, agent.epsilon.eps_final
+            agent.epsilon.eps = ef + (e0 - ef) * (1 - 1 / agent.epsilon.steps) ** start_steps
+        agent.fill_before_learning = args.relleno
+        next_eval = (start_steps // eval_every + 1) * eval_every
+        print(f"Loaded {resume_path.name}: continuing from step {start_steps}, epsilon {agent.epsilon.eps:.3f}, "
+              f"learning again after {args.relleno} new transitions (the replay memory starts empty).")
+
     scores_temp = []
-    steps = 0
-    last_steps = 0
+    steps = start_steps
+    last_steps = start_steps
     last_time = time.time()
     episodes = 0
     current_eval = 0
     scores_count = [0 for _ in range(num_envs)]
     scores = []
+    if resume_path is not None and not testing and os.path.exists(agent_name + "Experiment.npy"):
+        # keep the score history of the run being continued (for Experiment.npy and its plot)
+        scores = [list(s) for s in np.load(agent_name + "Experiment.npy")]
+        scores_temp = [s[0] for s in scores]
+        episodes = len(scores)
     observation, info = env.reset()
     processes = []
 
