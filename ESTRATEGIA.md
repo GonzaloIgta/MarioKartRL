@@ -32,7 +32,7 @@ El modelo parte de cero y "tonto". Meta de la fase: que avance por la pista, sin
 | Retroceder | No resta por sí mismo el progreso ganado; simplemente deja de sumar (y paga la penalización de "no avanzar"). |
 | Atasco | **Timeout de 700 frames** sin avanzar: `-1` y fin de episodio (terminal). Es el valor actual del repo. |
 | Choque con muro | **Penalización por flanco** (una sola vez al empezar el roce con la pared), usando `wall_collide`. |
-| Fuera de pista | **Penalización pequeña por frame** mientras las ruedas pisan hierba, tierra u otro terreno lento (offroad). Solo con la carrera en marcha. |
+| Fuera de pista | **Se juzga por el resultado de cada salida a la hierba** (tierra u otro terreno lento). Al volver a la pista se compara lo que ha avanzado con lo que habría avanzado por la pista en ese tiempo. Si ha sido un atajo de verdad, nada. Si no, **penalización fuerte** proporcional al tiempo perdido. Solo con la carrera en marcha. |
 | Caída al vacío | **Penalización por flanco** al caerse de la pista (una vez por caída, al empezar). Mientras reaparece, además, sigue sumando la penalización de "no avanzar". |
 | Mala salida | **Penalización única** si al empezar la carrera el agente no arranca: acelerar antes de tiempo hace que el kart se quede trompeando en la salida. |
 | Salida con turbo | **Recompensa única** si consigue el turbo de salida (acelerar en el momento justo de la cuenta atrás). |
@@ -64,6 +64,15 @@ Además, en la evaluación sin exploración (paso 3,25 M) el agente llega a ~2,8
 - **Que no se vuelva un fin en sí mismo:** la recompensa es pequeña frente al progreso, una por derrape y solo si el miniturbo llega a usarse (no por cargarlo). Si aun así el agente derrapa en rectas o zigzaguea para cobrarlo, poner un tope por vuelta.
 - **Observación extra:** añadir a la observación si está derrapando y la carga del miniturbo (leídas de memoria). En la imagen de 140×75 en gris las chispas casi no se ven, así que la red no sabe si ya tiene el miniturbo cargado.
 
+### PENDIENTE: objetos en las fases 1–3
+Visto en el entreno base: **gasta los objetos nada más cogerlos** (como `L` cambia casi en cada decisión, lo pulsa enseguida). Con una seta se tira a la hierba y con un plátano lo suelta delante de sí mismo. En las fases 1–3 no se premia usar objetos, así que solo estorban para aprender a conducir.
+
+Opciones:
+- **A (recomendada): `L` no hace nada en las fases 1–3.** La acción sigue existiendo (la red no cambia de tamaño y el warm start funciona), pero `apply_action` no pulsa `L` hasta la fase 4. El agente conduce sin objetos y en la fase 4 aprende a usarlos con sus propias recompensas. Lo que hay que vigilar: en la fase 4 el agente parte sin ninguna idea de cuándo usarlos.
+- **B: dejar `L` activo y castigar el uso inútil.** Por ejemplo, `-0.1` si lanza un plátano o concha y le golpea a él mismo en los siguientes 3 s. Es más complicado y no frena el gasto de setas.
+
+Excepción en las dos: durante la cuenta atrás, el bit de `L` controla el acelerador (ver "Salida").
+
 ### Descartado en esta fase
 - Reward por velocidad bruta.
 - Penalización específica por velocidad = 0 (sustituida por la de "no avanzar" medida por progreso).
@@ -73,7 +82,14 @@ Además, en la evaluación sin exploración (paso 3,25 M) el agente llega a ~2,8
 - Muro: `-0.1` por flanco.
 - No avanzar: `-0.001` por frame. Con frameskip 4, un término por frame pesa ×4 por acción del agente.
   - Un atasco completo suma `700 × -0.001 = -0.7`, por debajo del `-1` del timeout. Antes era `-0.002` (`-1.4`), que pesaba más que el propio timeout.
-- Fuera de pista: `-0.001` por frame, **sin sumarse** a la de "no avanzar": si en ese frame ya se cobra la de no avanzar, no se cobra la de fuera de pista. Así un atasco en la hierba sigue sumando `-0.7` como máximo. Como referencia, conducir bien da unos `+0.005` por frame de progreso (10 por vuelta de ~2000 frames), así que ir por la hierba quita ~20 % de lo que se gana avanzando, aparte de lo que se pierde por ir más lento.
+- Fuera de pista (decidido tras ver el entreno base: con cualquier turbo se tira a la hierba aunque no ataje):
+  - Una **salida** va del primer frame con las ruedas en terreno lento hasta el primero de vuelta en la pista (o hasta caerse o acabar el episodio).
+  - Al terminar la salida: `F` = frames fuera y `ΔRC` = lo que ha avanzado `RaceCompletion`. Lo esperado por pista es `F × v_ref`.
+  - `v_ref` = ritmo de avance por pista. Al principio, fijo: 1 vuelta cada ~2000 frames (`0.0005` por frame). Después, el ritmo medio del propio agente por pista en sus últimas vueltas, así se vuelve más exigente según mejora.
+  - Frames perdidos = `F − ΔRC / v_ref`. Si son ≤ 0, ha sido un atajo (ha avanzado al menos lo mismo que por pista): **no hay penalización**, con turbo o sin él.
+  - Si son > 0: **`-0.01` por frame perdido**, con un tope de `-2` por salida. Es el doble de lo que vale ese avance (`+0.005` por frame), así que una salida mala sale cara: perder 1 s (60 frames) cuesta `-0.6`. Rozar la hierba un instante cuesta muy poco, porque apenas pierde tiempo.
+  - Si la salida termina en **atasco (timeout) o caída**, no se aplica: ya la castigan esas reglas, y así un atasco en la hierba sigue costando menos que el `-1` del timeout más lo acumulado por no avanzar (`-1.7`), como en el resto de atascos.
+  - Sustituye a la penalización por frame que había antes (`-0.001` por frame en hierba) y a la excepción de la fase 4 para el turbo: ahora un atajo con seta bien hecho no se castiga en ninguna fase.
 - Caída al vacío: `-0.5` por caída.
 - Mala salida: `-0.5`, una vez por carrera.
 - Salida con turbo: `+0.5`, una vez por carrera. Simétrico con la mala salida y pequeño frente al progreso de una vuelta (+10), para que no compense arriesgar la salida a costa de lo demás.
@@ -85,7 +101,8 @@ Además, en la evaluación sin exploración (paso 3,25 M) el agente llega a ~2,8
 - Aplicar la penalización de "no avanzar" solo cuando la cuenta atrás (`countdownTimer`) haya terminado; no castigar la salida.
 - Comprobar que `RaceCompletion` no salta al cambiar de vuelta ni en respawns.
 - Vigilar que la suma de penalizaciones durante un atasco no supere el `-1` del timeout (con `-0.001` por frame suma `-0.7`; si se cambia el valor o el timeout, recalcularlo).
-- Fuera de pista: localizar en memoria el tipo de suelo que pisan las ruedas (en los datos de colisión del kart). En Mario Kart Wii el terreno lento son los tipos de colisión de offroad débil, normal y fuerte. Comprobarlo en Dolphin conduciendo a mano por hierba y por asfalto.
+- Fuera de pista: localizar en memoria el tipo de suelo que pisan las ruedas (en los datos de colisión del kart). En Mario Kart Wii el terreno lento son los tipos de colisión de offroad débil, normal y fuerte. Comprobarlo en Dolphin conduciendo a mano por hierba y por asfalto. `DolphinScript.py` ya lee `isTouchingOffroad`: comprobar si sirve.
+- Fuera de pista: medir `v_ref` real en Luigi Circuit (frames por vuelta conduciendo bien) y comprobar con un atajo conocido hecho a mano con seta que la regla no lo castiga.
 - Caída al vacío: usar el flanco de `bitfield0 & 0x10` ("fuera de pista antes de reaparecer", ver REVISION_ESTRATEGIA.md). Comprobar en Dolphin que se activa al caer y no en otros casos.
 - Mala salida y salida con turbo: comprobar cuánto avanza `RaceCompletion` en 90 frames con una salida quemada, una normal y una con turbo, y fijar los dos umbrales entre ellas.
 - Saltos y derrape: localizar en memoria el estado de derrape del kart (salto, derrapando) y la carga y el temporizador del miniturbo (en el movimiento del kart). Comprobar en Dolphin, jugando a mano, que el salto, el derrape y el miniturbo se distinguen bien.
@@ -188,7 +205,7 @@ Parte del modelo de la fase 3 (warm start). Meta: bajar el tiempo de carrera sin
 | Premio por vuelta | Al cerrar cada vuelta, premio **proporcional a lo que baje del tiempo de vuelta medio de referencia**. La referencia es el tiempo medio de vuelta al final de la fase 3 y se actualiza cada vez que mejora en evaluación. No se compara con la vuelta anterior, porque la 1ª vuelta lleva la salida y siempre es más lenta. |
 | Premio de tiempo total | Al llegar a meta, premio proporcional a lo que baje del **tiempo medio de carrera de la fase 3**. |
 | Usar setas | **Sin premio directo.** Un premio por seta haría que las gastara nada más cogerlas. El premio de tiempo ya enseña a guardarlas para usarlas donde más renten (atajos). |
-| Fuera de pista con turbo | **No se cobra la penalización de fuera de pista** mientras dura el turbo de una seta o una estrella. Los atajos atraviesan hierba y, con turbo, no se pierde velocidad. Sin esta excepción el agente aprendería a evitarlos. |
+| Fuera de pista con turbo | **Sin regla aparte.** La regla de fuera de pista de la fase 1 juzga cada salida por el resultado: un atajo con seta que gana terreno no se castiga, y tirarse a la hierba con turbo sin atajar sí. |
 | Golpear a una CPU | **+0.3** si una CPU empieza a girar en los **2 s** siguientes a que el agente lance un objeto. Una sola vez por objeto lanzado. |
 | Ser golpeado | **-0.3** cada vez que el agente es golpeado (su kart empieza a girar o cae). Por flanco. |
 | Defensa | Sin premio directo por llevar un objeto detrás. Con el castigo por ser golpeado debe aprender solo a esquivar, llevar plátano o concha detrás, usar los triples y guardar uno para romper una concha roja (lanzándolo hacia atrás cuando salga el aviso). |
@@ -233,7 +250,7 @@ Nada de esto está implementado todavía; la estrategia está definida solo en e
 - No avanzar: penalización por frame cuando `RaceCompletion` no sube, solo tras terminar `countdownTimer`.
 - Timeout de 700 frames: hoy cuenta frames sin cruzar un checkpoint (`frames_since_chkpt`); reescribirlo como frames sin batir el máximo.
 - Choque con muro: leer `wall_collide`, comprobar qué bit es el muro y cobrar por flanco (guardar el estado previo).
-- Fuera de pista: leer el tipo de suelo bajo las ruedas y cobrar por frame, sin sumarlo a la de no avanzar. En fase 4, no cobrarla con turbo de seta o estrella.
+- Fuera de pista: leer el tipo de suelo bajo las ruedas; al salir de la hierba, comparar `ΔRC` con `F × v_ref` y penalizar los frames perdidos (`-0.01` cada uno, tope `-2`). Llevar la media de `v_ref` por pista.
 - Caída al vacío: flanco de `bitfield0 & 0x10`.
 - Mala salida y salida con turbo: guardar `RaceCompletion` al pasar `stage` a 2 y comparar a los 90 frames con los dos umbrales.
 - Acelerador en la cuenta atrás: en `apply_action`, mientras `stage < 2`, poner `A` = bit de `L` y no pulsar `L`.
