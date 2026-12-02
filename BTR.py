@@ -1194,6 +1194,10 @@ def main():
     parser.add_argument('--mem_size', type=int, default=1048576)
     # reward: 0 = original of the repo, 1-4 = curriculum phases of ESTRATEGIA.md
     parser.add_argument('--fase', type=int, default=0)
+    # speed: environment steps (all Dolphins together) per gradient step; smaller = learns more from each step
+    parser.add_argument('--repaso_cada', type=int, default=64)
+    # speed: CPU threads for PyTorch in this process (0 = PyTorch default, which takes many cores from Dolphin)
+    parser.add_argument('--hilos_cpu', type=int, default=0)
     # continue from a saved model (its folder, step count and exploration level)
     parser.add_argument('--cargar', type=str, default=None,
                         help="Path of a .model to continue from. The run continues in that model's folder.")
@@ -1238,7 +1242,11 @@ def main():
 
     agent_name = "BTR_" + game + frame_name
 
-    replay_period = 64 / envs
+    # steps of each Dolphin between gradient steps. Must be a whole number: the original 64 / envs gives 21.33
+    # with 3 Dolphins, and the counter in Agent.learn then never returns to 0, so learning stops
+    replay_period = max(1, round(args.repaso_cada / envs))
+    if args.hilos_cpu > 0:
+        torch.set_num_threads(args.hilos_cpu)
     spi = 1
 
     if len(formatted_string) > 2:
