@@ -1137,7 +1137,7 @@ def non_default_args(args, parser):
         default_val = parser.get_default(arg)
         if user_val != default_val and default_val != "NameThisGame" and arg != "include_evals" and arg != "eval_envs"\
                 and arg != "num_eval_episodes" and arg != "analy"\
-                and arg not in ("cargar", "pasos_inicio", "eps_inicio", "relleno"):
+                and arg not in ("cargar", "pasos_inicio", "eps_inicio", "relleno", "iniciar_desde"):
 
             result.append(f"{arg}={user_val}")
     return ', '.join(result)
@@ -1199,6 +1199,10 @@ def main():
     # speed: CPU threads for PyTorch in this process (0 = PyTorch default, which takes many cores from Dolphin)
     parser.add_argument('--hilos_cpu', type=int, default=0)
     # continue from a saved model (its folder, step count and exploration level)
+    # warm start: a new run (own folder, steps from 0) whose network starts from a saved model, e.g. a new phase
+    parser.add_argument('--iniciar_desde', type=str, default=None,
+                        help="Path of a .model whose network starts a NEW run (new folder, steps from 0). "
+                             "Exploration starts at --eps_inicio (0.1 by default) and learning after --relleno steps.")
     parser.add_argument('--cargar', type=str, default=None,
                         help="Path of a .model to continue from. The run continues in that model's folder.")
     parser.add_argument('--pasos_inicio', type=int, default=None,
@@ -1318,6 +1322,19 @@ def main():
                   max_mem_size=args.mem_size)
 
     start_steps = 0
+    if args.iniciar_desde:
+        if resume_path is not None:
+            raise ValueError("Usa --cargar o --iniciar_desde, no los dos")
+        init_path = Path(args.iniciar_desde).resolve()
+        if not init_path.exists():
+            # the run folder was created relative to the project folder; try from there
+            init_path = (Path(__file__).resolve().parent / args.iniciar_desde).resolve()
+        agent.load_models(str(init_path))
+        agent.epsilon.eps = args.eps_inicio if args.eps_inicio is not None else 0.1
+        # the replay memory starts empty: learn once it holds --relleno transitions (not after the usual 200k)
+        agent.min_sampling_size = args.relleno
+        print(f"New run starting from {init_path.name}: epsilon {agent.epsilon.eps:.3f}, "
+              f"learning after {args.relleno} steps.")
     if resume_path is not None:
         if args.pasos_inicio is not None:
             start_steps = args.pasos_inicio
