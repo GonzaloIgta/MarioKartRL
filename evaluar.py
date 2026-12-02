@@ -75,8 +75,15 @@ def prepare_instance():
         shutil.copytree(ROOT / "MarioKartSaveStates", INSTANCE / "MarioKartSaveStates", copy_function=link_or_copy)
     if not (INSTANCE / "dolphin0").exists():
         print("Copiando Dolphin para la evaluación (solo la primera vez)...")
-        shutil.copytree(ROOT / "dolphin0", INSTANCE / "dolphin0",
-                        ignore=shutil.ignore_patterns("Cache", "Logs", "Dump", "ScreenShots", "StateSaves", "logg.txt"))
+        try:
+            # WiiSD.raw y play_rec.dat los tiene abiertos el Dolphin del entreno; Dolphin los crea si faltan
+            shutil.copytree(ROOT / "dolphin0", INSTANCE / "dolphin0",
+                            ignore=shutil.ignore_patterns("Cache", "Logs", "Dump", "ScreenShots", "StateSaves",
+                                                          "logg.txt", "WiiSD.raw", "play_rec.dat"))
+        except shutil.Error as e:
+            # algún otro fichero en uso: se copia todo lo demás y se avisa
+            for src, _, why in e.args[0]:
+                print(f"  No se ha copiado {src}: {why}")
     return sorted(f.name for f in (INSTANCE / "MarioKartSaveStates").rglob("*") if f.is_file() and ".s" in f.name)
 
 
