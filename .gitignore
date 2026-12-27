@@ -19,6 +19,12 @@ BTR_MarioKart*
 instance_info
 shared_site.txt
 mkw.iso
+mkw.rvz
+*.rvz
+*.model
+*.pt
+*.npz
+ghosts/
 shared_value.txt
 script_pid0.txt
 pid_num.txt

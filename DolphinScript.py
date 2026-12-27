@@ -24,6 +24,7 @@ if shared_site_path.exists() and shared_site_path.is_file():
 # Now we can import other libraries safely
 try:
     import time
+    import json
     import traceback
     import random
     import math
@@ -98,6 +99,8 @@ class Memory:
             # LapCompletion was on a per-checkpoint basis, RaceCompletion is interpolated
 
             self.currentLap = self.resolve_address(0x809BD730, [0xC, 0x0, 0x24])
+            self.maxLap = self.resolve_address(0x809BD730, [0xC, 0x0, 0x26])
+            self.raceFlags = self.resolve_address(0x809BD730, [0xC, 0x0, 0x38])
             self.countdownTimer = self.resolve_address(0x809BD730, [0x22])
             self.stage = self.resolve_address(0x809BD730, [0x28])
 
@@ -123,6 +126,7 @@ class Memory:
             self.leanRot = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x28, 0x294])
 
             # KartState
+            self.bitfield0 = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x4, 0x4])
             self.bitfield2 = self.resolve_address(0x809C18F8, [0x20, 0x0, 0x0, 0x4, 0xC])
 
             # KartCollide
@@ -226,10 +230,26 @@ class Memory:
 
         self.trickableTimer = 0
         self.trick_cooldown = 0
+        self.maxLap = 0
+        self.raceFlags = 0
+        self.bitfield0 = 0
 
     def update(self):
+        # Fast hot-path: read only the 10 addresses needed for phased rewards & telemetry.
+        self.race_position = memory.read_u8(self.addresses.race_position)
+        self.RaceCompletion = memory.read_f32(self.addresses.RaceCompletion)
+        self.maxLap = memory.read_u8(self.addresses.maxLap)
+        self.raceFlags = memory.read_u32(self.addresses.raceFlags)
+        self.stage = memory.read_u32(self.addresses.stage)
+        self.bitfield0 = memory.read_u32(self.addresses.bitfield0)
+        self.speed = memory.read_f32(self.addresses.speed)
+        self.surfaceFlags = memory.read_u32(self.addresses.surfaceFlags)
+        self.isTouchingOffroad = (self.surfaceFlags & 0x40) != 0
+        self.offroadInvincibility = memory.read_u16(self.addresses.offroadInvincibility)
+        self.mt_boost_timer = memory.read_u16(self.addresses.mt_boost_timer)
 
-        # my ones
+    def update_full(self):
+        # Full memory read (kept available for future reward phases in ESTRATEGIA.md)
         self.mt_boost_timer = memory.read_u16(self.addresses.mt_boost_timer)
         self.airtime = memory.read_u16(self.addresses.airtime)
 
@@ -256,6 +276,7 @@ class Memory:
         self.offroadInvincibility = memory.read_u16(self.addresses.offroadInvincibility)
 
         # KartCollide
+        self.surfaceFlags = memory.read_u32(self.addresses.surfaceFlags)
         self.isTouchingOffroad = self.surfaceFlags & (1 << (7 - 1)) != 0
 
         # Misc
@@ -329,11 +350,19 @@ class DolphinInstance:
             print("Error when creating shared memory")
 
         self.define_action_space()
+        # Cache savestate paths once at startup instead of scanning disk on every reset
+        self.save_states = [
+            str(file) for file in Path(save_states_path).rglob('*')
+            if file.is_file() and ".s" in file.name
+        ]
+        if not self.save_states:
+            raise FileNotFoundError(f"No savestates found in {save_states_path}")
+        self._resample_filter = getattr(Image, "Resampling", Image).BILINEAR
         self.reset()
 
     def define_action_space(self):
 
-        self.wii_dic = {
+        base_dic = {
             "Left": False, "Right": False, "Down": False,
             "Up": False, "Z": False, "R": False, "L": False,
             "A": True, "B": False, "X": False, "Y": False,
@@ -341,6 +370,7 @@ class DolphinInstance:
             "CStickY": 0, "TriggerLeft": 0, "TriggerRight": 0,
             "AnalogA": 0, "AnalogB": 0, "Connected": True
         }
+        self.wii_dic = base_dic.copy()
 
         # Define discrete action values
         self.stickX_values = [-1, -0.4, 0, 0.4, 1]
@@ -353,6 +383,33 @@ class DolphinInstance:
                           len(self.up_values) *
                           len(self.l_values))
 
+        # Precompute controller dicts for all discrete actions (O(1) lookup per frame):
+        # - _action_dicts (stage >= 2): A always held during race
+        # - _countdown_action_dicts (stage == 1): agent controls A via the L bit to learn start boost / avoid burnout
+        # - _intro_dict (stage == 0): neutral during intro camera pan
+        self._intro_dict = base_dic.copy()
+        self._intro_dict["A"] = False
+        self._action_dicts = []
+        self._countdown_action_dicts = []
+        for action in range(self.n_actions):
+            stick_idx = action // (2 * 2 * 2)
+            rem = action % (2 * 2 * 2)
+            r_idx = rem // (2 * 2)
+            rem = rem % (2 * 2)
+            up_idx = rem // 2
+            l_idx = rem % 2
+            d = base_dic.copy()
+            d["StickX"] = self.stickX_values[stick_idx]
+            d["R"] = self.r_values[r_idx]
+            d["Up"] = self.up_values[up_idx]
+            d["L"] = self.l_values[l_idx]
+            self._action_dicts.append(d)
+
+            dc = d.copy()
+            dc["A"] = self.l_values[l_idx]
+            dc["L"] = False
+            self._countdown_action_dicts.append(dc)
+
     def send_init_state(self, img):
         self.states[self.env_id] = img
         self.conn.send("Sent initial states")
@@ -360,7 +417,7 @@ class DolphinInstance:
     def recieve_action(self):
         self.applied_action = self.conn.recv()
 
-    def send_transition(self, reward, terminal, trun, new_img):
+    def send_transition(self, reward, terminal, trun, new_img, ep_info=None):
         # write into shared memory
 
         if self.reset_frame_buffer:
@@ -374,55 +431,85 @@ class DolphinInstance:
             self.states[self.env_id, -1] = new_img
 
         # send the rest over the socket
-        self.conn.send((reward, terminal, trun, {}))
+        self.conn.send((reward, terminal, trun, ep_info if ep_info is not None else {}))
 
 
     def process_indiv_frame(self, img):
-        # img == (834, 456), (this is 832 is the X, this is a widescreen image)
-
-        # greyscale
-        image = img.convert("L")
-
-        # resize image to our size
-        image = image.resize((self.window_x, self.window_y))
-
-        # convert image to numpy uint8
-        image = np.asarray(image).astype(np.uint8) #process Uint
-        # (x, y)
-        return image
+        # Convert RGB -> greyscale and downsample with fast BILINEAR (2.5-3x faster than default BICUBIC)
+        image = img.convert("L").resize((self.window_x, self.window_y), self._resample_filter)
+        # PIL "L" mode is already uint8; avoid redundant .astype() copy
+        return np.asarray(image)
 
     def process_frame(self, img):
         """
         :param img: numpy array of most recent (frame_pool) frames
         :return: returns the pooled observation
         """
-
-        observation = np.maximum(img[0], img[1])
-        return observation
+        if len(img) == 1:
+            return img[0]
+        return np.maximum(img[0], img[1])
 
     def get_mem_values(self):
         self.memory_tracker.update()
 
         self.mem_speed = self.memory_tracker.speed
-
         self.mem_race_pos = self.memory_tracker.race_position
-
-        # max race completion
         self.mem_race_com = self.memory_tracker.RaceCompletion
-
+        self.mem_max_lap = self.memory_tracker.maxLap
+        self.mem_race_flags = self.memory_tracker.raceFlags
+        self.mem_bitfield0 = self.memory_tracker.bitfield0
         self.mem_offroad_invin = self.memory_tracker.offroadInvincibility
         self.mem_touching_offroad = self.memory_tracker.isTouchingOffroad
-
+        self.mem_mt_boost = self.memory_tracker.mt_boost_timer
         self.mem_race_stage = self.memory_tracker.stage
 
-    def reset(self):
+    def _load_phase_config(self):
+        cfg_path = instance_info_folder / "phase_config.json"
+        phase = 0
+        random_start_frames = 0
+        forced_savestate = None
+        if cfg_path.exists():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+                phase = int(cfg.get("phase", 0))
+                random_start_frames = int(cfg.get("random_start_frames", 0))
+                forced_savestate = cfg.get("savestate") or None
+            except Exception:
+                pass
+        self.phase = phase
+        self.random_start_frames = max(0, random_start_frames)
+        self.forced_savestate = forced_savestate
 
+    def sync_after_reset(self):
+        """Re-baseline episode trackers after savestate load (and optional random start frames)."""
+        self.get_mem_values()
         self.ep_length = 0
+        self.frames_since_chkpt = 0
+        self.wrong_way_frames = 0
+        self.start_race_com = self.mem_race_com
+        self.max_race_com = self.mem_race_com
+        self.prev_race_com = self.mem_race_com
+        self.prev_max_lap = self.mem_max_lap
+        self.prev_wall_touch = (self.mem_bitfield0 & 0x60) != 0
+        self.prev_r_pressed = False
+        self.prev_mt_boost = self.mem_mt_boost
+        self.ep_wall_hits = 0
+        self.ep_end_reason = ""
+        # Position hysteresis state for Phase 3 overtaking
+        self.stable_pos = self.mem_race_pos
+        self.candidate_pos = self.mem_race_pos
+        self.candidate_pos_frames = 0
+        # Sync legacy checkpoint index for phase 0
+        self.current_checkpoint = 0
+        while self.mem_race_com > self.checkpoints[self.current_checkpoint]:
+            self.current_checkpoint += 1
+
+    def reset(self):
+        # Reload phase config on every episode so automatic phase promotions take effect live
+        self._load_phase_config()
 
         # this action will be applied directly before the frame is drawn
         self.applied_action = 0
-
-        self.frames_since_chkpt = 0
 
         self.num_checkpoints_per_lap = 10  # 3 laps total
         self.checkpoints = []
@@ -437,89 +524,206 @@ class DolphinInstance:
         for lap in range(num_laps):
             lap_start = start + lap * lap_length
             step = lap_length / num_checkpoints_per_lap
-            # Exclude the lap_start itself (since your tracker starts at 1.0, not 0.0)
             for i in range(1, num_checkpoints_per_lap + 1):
-                self.checkpoints.append(round(lap_start + i * step, 10))  # rounding for floating point issues
-
-        # just make sure we don't list index out of range
+                self.checkpoints.append(round(lap_start + i * step, 10))
         self.checkpoints.append(9999.)
 
-        # pick a random state to reset to
-        save_states = [file for file in Path(save_states_path).rglob('*') if file.is_file() and ".s" in file.name]
-        savestate.load_from_file(str(random.choice(save_states)))
+        # pick savestate: forced exact savestate (for eval / RKG recording) or random (for training)
+        chosen = None
+        if getattr(self, "forced_savestate", None):
+            if os.path.isfile(self.forced_savestate):
+                chosen = self.forced_savestate
+            else:
+                for s in self.save_states:
+                    if os.path.basename(s) == self.forced_savestate or s == self.forced_savestate:
+                        chosen = s
+                        break
+        if chosen is None:
+            chosen = random.choice(self.save_states)
+        self._last_savestate = os.path.basename(chosen)
+        savestate.load_from_file(chosen)
 
         self.memory_tracker = Memory()
+        self.sync_after_reset()
 
-        self.get_mem_values()
-
-        # move our current checkpoint to where we are based on spawn location
-        while self.mem_race_com > self.checkpoints[self.current_checkpoint]:
-            self.current_checkpoint += 1
-
-
-    def apply_action(self, action):
-        assert 0 <= action < self.n_actions, f"Action must be in 0..{self.n_actions-1}"
-
-        # reset dictionary to default state (A is always held down)
-        self.wii_dic = {
-            "Left": False, "Right": False, "Down": False,
-            "Up": False, "Z": False, "R": False, "L": False,
-            "A": True, "B": False, "X": False, "Y": False,
-            "Start": False, "StickX": 0, "StickY": 0, "CStickX": 0,
-            "CStickY": 0, "TriggerLeft": 0, "TriggerRight": 0,
-            "AnalogA": 0, "AnalogB": 0, "Connected": True
+    def build_ep_info(self):
+        laps_gained = max(0.0, float(self.max_race_com) - float(self.start_race_com))
+        return {
+            "finished": self.ep_end_reason == "finish",
+            "timeout": self.ep_end_reason == "timeout",
+            "end_reason": self.ep_end_reason,
+            "won": (self.ep_end_reason == "finish") and (int(self.mem_race_pos) == 1),
+            "race_pos": int(self.mem_race_pos),
+            "max_race_com": float(self.max_race_com),
+            "laps_gained": laps_gained,
+            "wall_hits": int(self.ep_wall_hits),
+            "ep_frames": int(self.ep_length),
+            "savestate": getattr(self, "_last_savestate", ""),
+            "phase": int(self.phase),
         }
 
-        self.get_mem_values()
-
-        # Decode indices. Can't lie ChatGPT did this, idn wtf is going on here
-        stick_idx = action // (2 * 2 * 2)
-        rem = action % (2 * 2 * 2)
-        r_idx = rem // (2 * 2)
-        rem = rem % (2 * 2)
-        up_idx = rem // 2
-        l_idx = rem % 2
-
-        # Set relevant fields
-        self.wii_dic["StickX"] = self.stickX_values[stick_idx]
-        self.wii_dic["R"] = self.r_values[r_idx]
-        self.wii_dic["Up"] = self.up_values[up_idx]
-        self.wii_dic["L"] = self.l_values[l_idx]
-
+    def apply_action(self, action):
         self.applied_action = action
-        controller.set_gc_buttons(0, self.wii_dic)
+        stage = getattr(self, "mem_race_stage", 2)
+        if stage >= 2:
+            controller.set_gc_buttons(0, self._action_dicts[action])
+        elif stage == 1:
+            controller.set_gc_buttons(0, self._countdown_action_dicts[action])
+        else:
+            controller.set_gc_buttons(0, self._intro_dict)
 
     def get_reward_terminal_trun(self):
-        reward = 0.
+        reward = 0.0
         terminal = False
         trun = False
 
         # refresh memory values
         self.get_mem_values()
-
         self.ep_length += 1
 
-        # checkpoint bonus
-        if self.mem_race_com > self.checkpoints[self.current_checkpoint]:
-            reward += 1.
-            self.current_checkpoint += 1
-            self.frames_since_chkpt = 0
+        # Wall collision rising-edge detection (bitfield0: 0x40 wall | 0x20 wall type 3)
+        wall_touch = (self.mem_bitfield0 & 0x60) != 0
+        wall_hit_edge = wall_touch and (not self.prev_wall_touch) and (self.mem_race_stage == 2)
+        self.prev_wall_touch = wall_touch
+        if wall_hit_edge:
+            self.ep_wall_hits += 1
 
-        # reward for finishing race and set terminal
+        # ---- Phase 0: Original baseline reward (10 discrete checkpoints per lap) ----
+        if self.phase == 0:
+            if self.mem_race_com > self.max_race_com and (self.mem_race_com - self.max_race_com) < 0.25:
+                self.max_race_com = self.mem_race_com
+
+            if self.mem_race_com > self.checkpoints[self.current_checkpoint]:
+                reward += 1.0
+                self.current_checkpoint += 1
+                self.frames_since_chkpt = 0
+
+            if self.mem_race_com >= 4.0:
+                reward = (13 - self.mem_race_pos) / 2.0
+                terminal = True
+                self.ep_end_reason = "finish"
+            elif self.mem_race_stage == 4:
+                reward = -1.0
+                terminal = True
+                self.ep_end_reason = "race_ended"
+            elif self.frames_since_chkpt > 700:
+                reward = -1.0
+                terminal = True
+                self.ep_end_reason = "timeout"
+
+            self.frames_since_chkpt += 1
+            return reward, terminal, trun
+
+        # ---- Phases 1, 2, 3 (ESTRATEGIA.md + REVISION_ESTRATEGIA.md) ----
+        # Only track progress/penalties/timeout once the race is actually running (stage == 2),
+        # so intro/countdown savestates (like s01) never get penalized or time out at start.
+        wrong_way_terminal = False
+        if self.mem_race_stage == 2:
+            delta = self.mem_race_com - self.max_race_com
+            step_delta = self.mem_race_com - self.prev_race_com
+            self.prev_race_com = self.mem_race_com
+
+            lakitu_wrong_way = (self.mem_race_flags & 0x4) != 0
+
+            if 1e-5 < delta < 0.25:
+                if self.phase >= 3:
+                    # Speed-weighted progress (unexploitable: only pays when beating max_race_com).
+                    # Rewards wheelies, boost pads, tight lines and avoiding grass every frame,
+                    # while keeping ~1.0x Q-value scale at safe 55 km/h speed for smooth warm start.
+                    speed_factor = 0.7 + 0.5 * min(max(self.mem_speed, 0.0) / 90.0, 1.3)
+                    reward += 10.0 * delta * speed_factor
+                else:
+                    reward += 10.0 * delta
+                self.max_race_com = self.mem_race_com
+                self.frames_since_chkpt = 0
+                self.wrong_way_frames = 0
+            elif (-0.02 < step_delta < -1e-5) or lakitu_wrong_way:
+                # Actively driving wrong-way OR facing wrong-way (Lakitu U-turn sign on, even
+                # while sitting still farming standstill mini-turbos on the grass).
+                backward = max(0.0, -step_delta) if -0.02 < step_delta < 0.0 else 0.0
+                reward -= (15.0 * backward + 0.01)
+                self.frames_since_chkpt += 1
+                self.wrong_way_frames += 1
+                if self.wrong_way_frames >= 120 or (self.wrong_way_frames >= 15 and (self.max_race_com - self.mem_race_com) > 0.05):
+                    wrong_way_terminal = True
+            else:
+                # Standing still (speed < 10, e.g. farming standstill mini-turbos or stuck on wall)
+                # gets a strong per-frame penalty; merely not beating max while moving gets -0.002/frame.
+                if abs(self.mem_speed) < 10.0:
+                    reward -= 0.01
+                else:
+                    reward -= 0.002
+                self.frames_since_chkpt += 1
+                if step_delta > 1e-5:
+                    self.wrong_way_frames = 0
+
+            # Wall collision flank penalty
+            if wall_hit_edge:
+                reward -= 0.2
+
+            # Phase >= 3 driving technique shaping:
+            # 1) Smart offroad penalty: punish grass ONLY when NOT boosted by mushroom/star/boost pad
+            # 2) Anti-hop-spam: tiny -0.04 on R rising edge (holding R to drift is free!)
+            # 3) Real racing mini-turbo bonus: +0.50 on mt_boost_timer edge while racing on road
+            if self.phase >= 3:
+                if self.mem_touching_offroad and self.mem_offroad_invin == 0:
+                    reward -= 0.008
+
+                r_pressed = self._action_dicts[self.applied_action]["R"]
+                if r_pressed and not self.prev_r_pressed:
+                    reward -= 0.04
+                self.prev_r_pressed = r_pressed
+
+                mt_started = (self.mem_mt_boost > 0) and (self.prev_mt_boost == 0)
+                self.prev_mt_boost = self.mem_mt_boost
+                if mt_started and self.mem_speed >= 45.0 and (not self.mem_touching_offroad) and delta > 0.0:
+                    reward += 0.50
+
+            # Phase >= 2: Lap completion bonus (+2 via maxLap, never farmable in reverse;
+            # requires maxLap >= 2 so crossing start line 0->1 on s01 does not pay)
+            if self.phase >= 2 and self.mem_max_lap > self.prev_max_lap:
+                if self.mem_max_lap >= 2:
+                    completed_laps = self.mem_max_lap - max(1, self.prev_max_lap)
+                    if completed_laps > 0:
+                        reward += 2.0 * completed_laps
+                self.prev_max_lap = self.mem_max_lap
+
+            # Note: 30-frame delayed overtaking (+0.3/-0.5) was disabled because off-screen CPU battles
+            # and the 30-frame lag (7.5 steps > n_step=3) injected unpredictable TD-error noise into PER,
+            # causing loss creep (0.06 -> 0.25) on layer_norm=0 models. Speed-weighted progress, smart
+            # offroad, anti-hop-spam, real mini-turbos (+0.50), lap (+2) and finish (+4 for 1st) remain active.
+        elif self.mem_race_stage < 2:
+            # Keep baseline synced during intro/countdown
+            self.max_race_com = max(self.max_race_com, self.mem_race_com)
+            self.prev_race_com = self.mem_race_com
+            self.prev_max_lap = max(self.prev_max_lap, self.mem_max_lap)
+            self.stable_pos = self.mem_race_pos
+            self.candidate_pos = self.mem_race_pos
+            self.candidate_pos_frames = 0
+
+        # Terminal checks
         if self.mem_race_com >= 4.0:
-            # reward based on position
-            reward = (13 - self.mem_race_pos) / 2
+            if self.phase >= 2:
+                # Added (+=), not overwritten
+                reward += (13 - self.mem_race_pos) / 2.0
+            if self.phase >= 3 and self.mem_race_pos == 1:
+                reward += 4.0
             terminal = True
-        # race has ended, reset
+            self.ep_end_reason = "finish"
         elif self.mem_race_stage == 4:
-            reward = -1
+            reward -= 1.0
             terminal = True
-        # reset condition.
-        elif self.frames_since_chkpt > 700:
-            reward = -1.
+            self.ep_end_reason = "race_ended"
+        elif wrong_way_terminal:
+            # Heavy sanction + immediate reset for sustained wrong-way driving / Lakitu U-turn
+            reward -= 2.5
             terminal = True
-
-        self.frames_since_chkpt += 1
+            self.ep_end_reason = "timeout"
+        elif self.frames_since_chkpt > 300:
+            # 5s without beating max RaceCompletion (prevents sitting still farming mini-turbos)
+            reward -= 1.0
+            terminal = True
+            self.ep_end_reason = "timeout"
 
         return reward, terminal, trun
 
@@ -535,10 +739,10 @@ for i in range(8):
 img = Image.frombytes('RGB', (width, height), data, 'raw')
 
 print("Processing init state...")
-img = env.process_indiv_frame(img)
-img = np.array([img for _ in range(env.frameskip)])
+last_frame = env.process_indiv_frame(img)
+init_stack = np.repeat(last_frame[None, :, :], env.framestack, axis=0)
 
-env.send_init_state(img)
+env.send_init_state(init_stack)
 
 print("Sent init state")
 
@@ -553,10 +757,10 @@ reward = 0
 terminal = False
 trun = False
 
-frames_pooled = 2
+# Single-frame capture on the final frame of frameskip (Mario Kart Wii has no Atari sprite flicker;
+# cuts Vulkan GPU->CPU framebuffer readbacks and PIL resizes in half).
+frames_pooled = 1
 print("Starting Main Loop...")
-# atari pools the most recent two frames, don't blame me why its so confusing
-frame_data = np.zeros((frames_pooled, env.window_y, env.window_x), dtype=np.uint8)
 while True:
 
     # get action from main Dolphin Script
@@ -564,10 +768,9 @@ while True:
 
     for i in range(env.frameskip):
         if i >= env.frameskip - frames_pooled:
-            # get frame data
+            # Capture framebuffer only on the final frame of frameskip
             (width, height, data) = await event.framedrawn()
-            new_img = env.process_indiv_frame(Image.frombytes('RGB', (width, height), data, 'raw'))
-            frame_data[i - frames_pooled] = new_img
+            last_frame = env.process_indiv_frame(Image.frombytes('RGB', (width, height), data, 'raw'))
         else:
             # no frame data, just skip frame
             await event.frameadvance()
@@ -580,15 +783,8 @@ while True:
             reward += rewardN
 
         if terminal or trun:
-            # send transition so we can carry going on while resetting
-            new_img = Image.frombytes('RGB', (width, height), data, 'raw')
-            new_img = env.process_indiv_frame(new_img)
-
-            for i in range(frames_pooled):
-                frame_data[i] = new_img
-
-            new_img = env.process_frame(np.array(frame_data).copy())
-            env.send_transition(reward, terminal, trun, new_img.copy())
+            # send transition + episode telemetry so master can track metrics & auto-promote phases
+            env.send_transition(reward, terminal, trun, last_frame, ep_info=env.build_ep_info())
 
             # add some time here or dolphin seems to freeze up sometimes
             for _ in range(2):
@@ -596,16 +792,26 @@ while True:
 
             env.reset()
 
-            for _ in range(1):
-                await event.frameadvance()
+            # Optional random start frames (breaks Dolphin determinism on the 8 savestates)
+            if env.random_start_frames > 0 and env.mem_race_stage == 2:
+                n_rand = random.randint(0, env.random_start_frames)
+                for r_i in range(max(1, n_rand)):
+                    if n_rand > 0 and r_i % 4 == 0:
+                        env.applied_action = random.randrange(env.n_actions)
+                    await event.frameadvance()
+                env.applied_action = 0
+                env.sync_after_reset()
+            else:
+                for _ in range(1):
+                    await event.frameadvance()
 
             # reset frame_buffer
             env.reset_frame_buffer = True
             break
 
     if not (terminal or trun):
-        new_img = env.process_frame(np.array(frame_data).copy())
-        env.send_transition(reward, terminal, trun, new_img)
+        step_info = {"stage": int(env.mem_race_stage), "race_com": float(env.mem_race_com)} if getattr(env, "forced_savestate", None) else None
+        env.send_transition(reward, terminal, trun, last_frame, ep_info=step_info)
 
     reward = 0
     terminal = False

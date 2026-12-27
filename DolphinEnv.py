@@ -12,6 +12,7 @@ from multiprocessing import shared_memory
 import threading
 import signal
 import hashlib
+import json
 import platform
 
 # remove any existing shared memory
@@ -26,14 +27,15 @@ except FileNotFoundError:
 except Exception as e:
     print(f"Error cleaning old shared memory: {e}")
 
-FILE_PATH = Path.cwd() / "shared_value.txt"
-SITE_FILE_PATH = Path.cwd() / "shared_site.txt"
+SCRIPT_DIR = Path(os.path.dirname(os.path.abspath(__file__)))
+FILE_PATH = SCRIPT_DIR / "shared_value.txt"
+SITE_FILE_PATH = SCRIPT_DIR / "shared_site.txt"
 INITIAL_VALUE = 99999.
 
 def get_value() -> float:
     """
-    Read a float from shared_value.txt in the current directory.
-    If it doesn’t exist yet, create it with INITIAL_VALUE.
+    Read a float from shared_value.txt in the project directory.
+    If it doesn't exist yet, create it with INITIAL_VALUE.
     """
     if not FILE_PATH.exists():
         FILE_PATH.write_text(str(INITIAL_VALUE))
@@ -42,21 +44,21 @@ def get_value() -> float:
 
 def set_value(new_val: float):
     """
-    Overwrite shared_value.txt in the current directory with the given float.
+    Overwrite shared_value.txt in the project directory with the given float.
     """
     FILE_PATH.write_text(str(float(new_val)))
 
 
 def calculate_md5(file_path):
     """
-    Calculates a file's md5
+    Calculates a file's md5 using large 4MB chunks (~10x faster than 4KB chunks on 4.4GB ISOs).
     """
     md5_hash = hashlib.md5()
-    
+
     with open(file_path, "rb") as file:
-        for chunk in iter(lambda: file.read(4096), b""):
+        for chunk in iter(lambda: file.read(4 * 1024 * 1024), b""):
             md5_hash.update(chunk)
-    
+
     return md5_hash.hexdigest()
   
 def set_shared_site():
@@ -71,7 +73,7 @@ def set_shared_site():
 
 class DolphinEnv:
     def __init__(self, num_envs, gamename="LC", gamefile="mkw.iso", project_folder=None,
-                 games_folder=None):
+                 games_folder=None, phase=0, random_start_frames=0, savestate=None):
 
         script_directory = Path(os.path.dirname(os.path.abspath(__file__)))
 
@@ -101,12 +103,15 @@ class DolphinEnv:
 
         self.project_folder = Path(project_folder) if not isinstance(project_folder, Path) else project_folder
         self.games_folder = Path(games_folder) if not isinstance(games_folder, Path) else games_folder
-        self._check_iso_validity()
         self.instance_info_folder = self.project_folder / Path('instance_info')
         self.instance_info_folder.mkdir(exist_ok=True)
+        self._check_iso_validity()
 
-        # write the number of envs for the slaves to read
+        # write the number of envs and initial phase config for the slaves to read
         (self.instance_info_folder / 'num_envs.txt').write_text(str(self.num_envs))
+        self.phase = int(phase)
+        self.random_start_frames = int(random_start_frames)
+        self.set_phase_config(self.phase, self.random_start_frames, savestate=savestate)
 
         self.ids = list(range(self.num_envs))
         self.script_pids = [-1] * self.num_envs
@@ -153,12 +158,60 @@ class DolphinEnv:
 
         game_path = self.games_folder / self.gamefile
 
-        if(not os.path.exists(game_path)):
+        if not os.path.exists(game_path):
+            # Auto-detect .rvz / .iso / .wbfs if default mkw.iso is not present
+            for alt_name in ("mkw.rvz", "mkw.iso", "mkw.wbfs"):
+                alt_path = self.games_folder / alt_name
+                if os.path.exists(alt_path):
+                    print(f"[Info] '{self.gamefile}' not found; using '{alt_name}' instead.")
+                    self.gamefile = alt_name
+                    game_path = alt_path
+                    break
+
+        if not os.path.exists(game_path):
             raise FileNotFoundError(f"File {game_path} doesn't exist.")
-        elif(calculate_md5(game_path) not in valid_numbers):
+
+        # Cache MD5 by (size, mtime) so subsequent launches don't re-read 4.38GB every time
+        stat = os.stat(game_path)
+        cache_key = f"{game_path.resolve()}|{stat.st_size}|{int(stat.st_mtime)}"
+        cache_file = self.instance_info_folder / "iso_md5_cache.txt"
+        iso_md5 = None
+        if cache_file.exists():
+            try:
+                cached_lines = cache_file.read_text().strip().splitlines()
+                if len(cached_lines) == 2 and cached_lines[0] == cache_key:
+                    iso_md5 = cached_lines[1]
+            except Exception:
+                iso_md5 = None
+
+        if iso_md5 is None:
+            iso_md5 = calculate_md5(game_path)
+            try:
+                cache_file.write_text(f"{cache_key}\n{iso_md5}")
+            except Exception:
+                pass
+
+        if iso_md5 not in valid_numbers:
             print("Warning: Unsupported ROM, might encounter some issues. Please refer to README.md.")
         else:
             print("The ROM provided is valid.")
+
+    def set_phase_config(self, phase, random_start_frames=None, savestate=None):
+        """Atomically publish reward phase & reset randomization config for all Dolphin slaves."""
+        self.phase = int(phase)
+        if random_start_frames is not None:
+            self.random_start_frames = int(random_start_frames)
+        cfg_path = self.instance_info_folder / "phase_config.json"
+        tmp_path = self.instance_info_folder / "phase_config.json.tmp"
+        data = {
+            "phase": self.phase,
+            "random_start_frames": self.random_start_frames,
+        }
+        if savestate:
+            data["savestate"] = str(savestate)
+        payload = json.dumps(data)
+        tmp_path.write_text(payload, encoding='utf-8')
+        os.replace(tmp_path, cfg_path)
 
     def increment_alive(self, path='alive.txt'):
         path = self.project_folder / Path(path)
@@ -182,18 +235,33 @@ class DolphinEnv:
         (self.instance_info_folder/'pid_num.txt').write_text(str(i))
         (self.instance_info_folder/f'instance_id{i}.txt').write_text(str(i))
 
+        # Delete stale pid file before launch so restart_instance never reads an old PID
+        pid_file = self.instance_info_folder / f'script_pid{i}.txt'
+        if pid_file.exists():
+            try:
+                pid_file.unlink()
+            except Exception:
+                pass
+
+        # Warn if this Dolphin instance lacks portable User/Config (would silently cap to 60 FPS!)
+        ini_path = self.project_folder / f'dolphin{i}' / 'User' / 'Config' / 'Dolphin.ini'
+        if not ini_path.exists():
+            print(f"[WARN] {ini_path} does not exist! dolphin{i} will run with default 60 FPS cap "
+                  f"and bottleneck ALL other instances. Copy dolphin0/User into dolphin{i}/User!")
+
         script_path = self.project_folder / 'DolphinScript.py'
 
-        # launch the process
+        # launch the process directly (avoid cmd /c quote-stripping bugs on Windows)
         platform_name = platform.system()
-        if(platform_name == "Windows"):
+        if platform_name == "Windows":
             exe_path = self.project_folder / f'dolphin{i}' / 'Dolphin.exe'
-            cmd = (
-                f'cmd /c {exe_path} '
-                f'--no-python-subinterpreters '
-                f'--script "{script_path}" '
-                f'\\b --exec="{self.games_folder/self.gamefile}"'
-            )
+            cmd = [
+                str(exe_path),
+                '--no-python-subinterpreters',
+                '--script', str(script_path),
+                r'\b',
+                f'--exec={self.games_folder / self.gamefile}',
+            ]
         elif(platform_name == "Linux"):
             exe_path = self.project_folder / f'dolphin{i}' / 'dolphin-emu'
             cmd = (
@@ -264,7 +332,8 @@ class DolphinEnv:
         dones = []
         truns = []
         infos = {"final_observation":[], "Ignore": np.array([False for i in range(self.num_envs)]),
-                 "First": np.array([False for i in range(self.num_envs)])}
+                 "First": np.array([False for i in range(self.num_envs)]),
+                 "ep_info": [None for _ in range(self.num_envs)]}
 
         for i in range(self.num_envs):
 
@@ -290,6 +359,8 @@ class DolphinEnv:
                 rewards.append(reward)
                 dones.append(done)
                 truns.append(trun)
+                if info:
+                    infos["ep_info"][i] = info
 
                 if done or trun:
                     self.is_resetting[i] = 8
@@ -360,9 +431,56 @@ class DolphinEnv:
         # wait to allow the process to die
         time.sleep(1.0)
 
-        # 4) re‐launch and accept
+        # 4) re-launch and accept
         self.create_dolphin(i)
         print(f"[Master] Dolphin env {i} restarted!")
+
+    def close(self):
+        """Cleanly terminate all Dolphin processes, close sockets, and release shared memory."""
+        for i in range(self.num_envs):
+            conn = self.listeners[i]
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self.listeners[i] = None
+
+            pid = self.script_pids[i]
+            if pid and pid > 0:
+                try:
+                    if platform.system() == "Windows":
+                        subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    else:
+                        os.kill(pid, signal.SIGTERM)
+                except Exception:
+                    pass
+
+            p = self.processes[i]
+            if p is not None and p.poll() is None:
+                try:
+                    p.kill()
+                    p.wait(timeout=3)
+                except Exception:
+                    pass
+
+        for raw in self.raw_listeners:
+            try:
+                raw.close()
+            except Exception:
+                pass
+
+        if hasattr(self, "shm") and self.shm is not None:
+            try:
+                self.shm.close()
+            except Exception:
+                pass
+            try:
+                self.shm.unlink()
+            except Exception:
+                pass
+            self.shm = None
 
 
 

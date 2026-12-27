@@ -102,6 +102,23 @@ def main():
     print(f"\nDevice: {device}")
 
 
+    # Inspect checkpoint before constructing Agent so layer_norm / .pt checkpoints load seamlessly
+    loaded = torch.load(model_path, map_location=device, weights_only=False)
+    if isinstance(loaded, dict) and 'net' in loaded:
+        state_dict = loaded['net']
+        cfg = loaded.get('config', {})
+        layer_norm = int(cfg.get('layer_norm', layer_norm))
+        model_size = float(cfg.get('model_size', model_size))
+        linear_size = int(cfg.get('linear_size', linear_size))
+        spectral = int(cfg.get('spectral', spectral))
+        taus = int(cfg.get('taus', taus))
+        ncos = int(cfg.get('ncos', ncos))
+    else:
+        state_dict = loaded
+        # Auto-detect whether this .model file was trained with LayerNorm
+        has_ln = any('LN_V' in k or 'LN_A' in k for k in state_dict.keys())
+        layer_norm = 1 if has_ln else 0
+
     env = DolphinEnv(envs)
     print(env.observation_space)
     print(env.action_space[0])
@@ -112,14 +129,20 @@ def main():
                   model_size=model_size, linear_size=linear_size, ncos=ncos, replay_period=replay_period,
                   framestack=framestack, per_alpha=per_alpha, layer_norm=layer_norm,
                   eps_steps=eps_steps, eps_disable=eps_disable, n=nstep,
-                  munch_alpha=munch_alpha, grad_clip=grad_clip, imagex=140, imagey=75, spi=spi)
+                  munch_alpha=munch_alpha, grad_clip=grad_clip, imagex=140, imagey=75, spi=spi,
+                  eval_only=True)
 
-    agent.load_models(model_path)
+    agent.net.load_state_dict(state_dict)
+    agent.tgt_net.load_state_dict(state_dict)
+    agent.net.eval()
+    agent.eval_mode = True
+    agent.disable_noise(agent.net)
 
     scores_temp = []
     steps = 0
     last_steps = 0
     last_time = time.time()
+    next_log = 600
     episodes = 0
     current_eval = 0
     scores_count = [0 for _ in range(num_envs)]
@@ -129,50 +152,51 @@ def main():
 
     summary(agent.net, (framestack, 75, 140))
 
-    while steps < n_steps:
-        steps += num_envs
-        try:
-            action = agent.choose_action(observation)
-        except Exception as e:
-            print(f"Error: {e}")
-            print(f"Observation: {observation}")
-            raise Exception("Stop! Error Occurred")
+    try:
+        while steps < n_steps:
+            steps += num_envs
+            try:
+                action = agent.choose_action(observation)
+            except Exception as e:
+                print(f"Error: {e}")
+                print(f"Observation: {observation}")
+                raise Exception("Stop! Error Occurred")
 
-        env.step_async(action)
-        observation_, reward, done_, trun_, info = env.step_wait()
+            env.step_async(action)
+            observation_, reward, done_, trun_, info = env.step_wait()
 
-        for i in range(num_envs):
-            scores_count[i] += reward[i]
-            if done_[i] or trun_[i]:
-                episodes += 1
-                scores.append([scores_count[i], steps])
-                scores_temp.append(scores_count[i])
-                scores_count[i] = 0
+            for i in range(num_envs):
+                scores_count[i] += reward[i]
+                if done_[i] or trun_[i]:
+                    episodes += 1
+                    scores.append([scores_count[i], steps])
+                    scores_temp.append(scores_count[i])
+                    scores_count[i] = 0
 
-        for stream in range(num_envs):
+            for stream in range(num_envs):
 
-            if info["Ignore"][stream]:
-                continue
+                if info["Ignore"][stream]:
+                    continue
 
-            if info["First"][stream]:
-                observation[stream] = observation_[stream]
+                if info["First"][stream]:
+                    observation[stream] = observation_[stream]
 
-            next_obs = observation_[stream] if not trun_[stream] else np.array(info["final_observation"][stream])
+            observation = observation_
 
-        observation = observation_
-
-        if steps % 600 == 0 and len(scores) > 0:
-            avg_score = np.mean(scores_temp[-50:])
-            if episodes % 1 == 0:
+            if steps >= next_log and len(scores) > 0:
+                avg_score = np.mean(scores_temp[-50:])
                 print('{} avg score {:.2f} total_timesteps {:.0f} fps {:.2f} games {}'
                       .format(agent_name, avg_score, steps,
-                              (steps - last_steps) / (time.time() - last_time), episodes), flush=True)
+                              (steps - last_steps) / max(1e-6, time.time() - last_time), episodes), flush=True)
                 last_steps = steps
                 last_time = time.time()
-
-    # wait for our evaluations to finish before we quit the program
-    for process in processes:
-        process.join()
+                next_log = steps + 600
+    except KeyboardInterrupt:
+        print("\nEvaluation interrupted by user.")
+    finally:
+        for process in processes:
+            process.join()
+        env.close()
 
     print("Evaluations finished, job completed successfully!")
 
